@@ -25,6 +25,10 @@ replacement. The relaunch inherits the run's materials and cutoff from
 `PO_RAW_MATERIALS_DIR` (default `test_materials`) and
 `PO_RESEARCH_CUTOFF` (default `2026-11`) — set them in the job's
 environment when resuming a run that did not use the defaults (Patch 12).
+For a run launched with `--use_plotting`, also set `PO_USE_PLOTTING=true`
+(`PO_PLOTTING_MODEL`, default `deepseek-flash`) so the relaunch keeps
+generating figures (Patch 13 addendum); without it a resumed run would
+silently skip the plotting phase if it had not completed yet.
 
 ## When the job is finished
 
@@ -67,7 +71,8 @@ crontab line:
 - **schedule:** every 15 minutes, timezone of the user
 - **body:** run `bash $PO_HOME/watchdog.sh <out1> <out2>` (with
   `PO_RAW_MATERIALS_DIR` / `PO_RESEARCH_CUTOFF` exported when the run
-  did not use the defaults), then verify ground truth yourself:
+  did not use the defaults, and `PO_USE_PLOTTING=true` when the run
+  was launched with `--use_plotting`), then verify ground truth yourself:
   check whether `<out>/final_paper.pdf` exists (≥ 1 KB) for each dir.
   Both PDFs exist → disable this job (`cron.update`, enabled false)
   and send ONE completion message with sizes and paths. Any dir
