@@ -1,0 +1,34 @@
+paper-orchestra-agents — NOTICE
+================================
+
+This repository holds only the integration layer for running
+PaperOrchestra from AI agents on non-Gemini backends, plus the patches
+that make that possible. It does not vendor the upstream code.
+
+Upstream project
+----------------
+PaperOrchestra — Google Cloud AI Research
+https://github.com/google-research/paper-orchestra
+Licensed under the Apache License, Version 2.0 (see LICENSE, a copy of
+upstream's license file). The setup script (`setup.sh`) clones upstream
+at the pinned commit d9bae997e793a015ed38bb1605be9eb58c00284f and applies
+`patches/paper-orchestra-agents.patch` to it.
+
+What this repo contains
+-----------------------
+- `run_po.py` / `run_po.sh` / `live_test_outline.py` / `watchdog.sh` —
+  launcher and resume watchdog, written for this integration.
+- `patches/paper-orchestra-agents.patch` + `PATCHES.md` — modifications
+  to upstream files (unified LLM router, arXiv/S2/PubMed literature
+  discovery, DeepSeek backend, resume support, refinement-loop fix).
+- `skills/`, `agents/`, `hermes/`, `cron/` — agent skill, playbooks,
+  Hermes tool snippets, watchdog job definition.
+- `test_materials/`, `test_materials_psvd/` — synthetic test fixtures
+  (invented data, labeled as such in the files).
+- `setup.sh`, `tests/`, `docs/` — installer, resume unit tests,
+  verified test record.
+
+Other components installed by `setup.sh` (not redistributed here):
+TinyTeX (https://tug.org/tinytex/, installed from the official
+installer with `--with-tinytex`) and the Python packages in upstream's
+`requirements.txt`, each under its own license.
