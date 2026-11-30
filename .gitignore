@@ -1,0 +1,13 @@
+# Generated PaperOrchestra outputs (never commit a run's PDF/logs)
+test_output*/
+*.log
+.watchdog/
+# Build artifacts
+.venv/
+__pycache__/
+# TinyTeX installer temp dir (setup.sh --with-tinytex)
+.tmp-tinytex/
+# A checkout built inside this repo (setup.sh defaults to beside it)
+paper-orchestra/
+# Any PDF produced by a run (the two fixture dirs hold .md only)
+*.pdf
