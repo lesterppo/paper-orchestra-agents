@@ -2,7 +2,8 @@
 
 All runs used the patched checkout (upstream commit
 `d9bae997e793a015ed38bb1605be9eb58c00284f`), DeepSeek `deepseek-flash`
-for writer and reflection, the `cvpr2025` template, and no plotting.
+for writer and reflection, and the `cvpr2025` template. The first two
+runs used no plotting; Deep test 3 used `--use_plotting` (Patch 13).
 Both fixtures are **synthetic and labeled invented in the files
 themselves** — the numbers below are pipeline-verification numbers,
 not real research results. Every output is a first draft; numbers and
@@ -50,10 +51,36 @@ Both runs finished on the first attempt with **zero relaunches** —
 no VM replacement hit either run. The watchdog was disabled after
 completion.
 
+## Deep test 3 — GI meta-analysis (2026-12-01)
+
+Materials: the author's own vonoprazan–amoxicillin dual vs bismuth
+quadruple first-line H. pylori meta-analysis (9 primary RCTs, 2,542
+patients; REAL data, not a fixture) — the materials are NOT shipped in
+this repo (unpublished). This run exercised the matplotlib plotting
+agent (Patch 13): every figure is drawn from the numbers in the
+materials. Key results, verbatim in both PDFs: pooled ITT RR 1.036
+(95% CI 0.997–1.076, p = 0.068); adverse-event RR 0.447 (95% CI
+0.378–0.53).
+
+| Run | PDF | Pages | Figures | Finished (HKT) |
+|---|---|---|---|---|
+| Muse | 586,267 bytes | 16 | 5 | ~06:51 |
+| Hermes | 796,007 bytes | 14 | 7 | ~07:02 |
+
+Muse's 5 figures: ITT forest, adverse-event forest, duration subgroup,
+sensitivity forest, study-selection flow. Hermes's 7 figures add a
+funnel plot (Egger p = 0.889) and a GRADE summary figure. Both runs
+finished on the first attempt, zero relaunches. Cutoff note: the Muse
+run used `--research_cutoff 2026-11`; the Hermes run used `2026-12`
+(a one-month difference set by the Hermes agent) — the literature
+searched is effectively the same.
+
 ## What was NOT verified
 
-- Plotting (`--use_plotting`): Gemini-only, unpatched, rejected by
-  the launcher. No run has produced a figure.
+- Plotting (`--use_plotting`): verified by Deep test 3 (Patch 13
+  matplotlib agent) — 5 and 7 figures embedded in the two GI PDFs.
+  The upstream Gemini-only PaperBanana agent is still unpatched and
+  unusable from a Muse VM sandbox.
 - Gemini backend: not wired in; no run has used a Gemini model.
 - OpenAI full run: outline-only was verified (gpt-5-mini, 1m18s);
   no full run has been done on an OpenAI model.
