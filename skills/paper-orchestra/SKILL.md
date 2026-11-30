@@ -59,9 +59,18 @@ Templates: `templates/cvpr2025`, `templates/iclr2025`. Outputs in
   still works; pass both model flags to use it. Gemini is unavailable
   in this integration (no Gemini backend is wired in); the launcher
   rejects Gemini model names.
-- **No plotting.** `--use_plotting true` is rejected; the plotting agent
-  is Gemini-only and unpatched. Supply figures in
-  `raw_materials/figures/` when running without plotting.
+- **Plotting works on DeepSeek/OpenAI.** `--use_plotting` renders each
+  planned figure with the matplotlib agent (Patch 13): the model writes
+  a matplotlib script, it is executed locally and the PNG is verified
+  with PIL; the plotting model defaults to the writer model
+  (`deepseek-flash`). A `plot` figure whose data is absent from the raw
+  materials is skipped, never plotted from invented numbers. The
+  upstream PaperBanana plotting agent is Gemini-only and still
+  unavailable, so `--use_plotting` with a Gemini plotting model is
+  rejected. No visual critic: fix rounds are code-level (traceback-
+  driven), and diagrams are schematic matplotlib drawings, not
+  AI-generated art. If a watchdog relaunches a plotting run, set
+  `PO_USE_PLOTTING=true` so the relaunch keeps `--use_plotting`.
 - **First draft only.** It writes up finished work; it does not design or
   run experiments. Verify every number against the experimental log and
   every citation against its source before the user submits anything.
