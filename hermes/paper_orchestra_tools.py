@@ -57,13 +57,16 @@ PO_ROOT = WORKSPACE
            "paper_orchestra_status. Raw materials dir must contain "
            "idea_sparse.md + experimental_log.md. Output is LaTeX + "
            "final_paper.pdf in output_dir. Model must be a DeepSeek or "
-           "OpenAI model (default deepseek-flash); Gemini and plotting "
-           "are unavailable.",
+           "OpenAI model (default deepseek-flash); Gemini is unavailable. "
+           "Pass plotting=true to generate figures with the matplotlib "
+           "plotting agent (charts drawn from the numbers in the raw "
+           "materials; no invented data).",
           {"raw_materials_dir": s("dir with idea_sparse.md + experimental_log.md, under the workspace root"),
            "template": s("cvpr2025 or iclr2025, or a template dir path under the workspace root"),
            "output_dir": s("output dir under the workspace root"),
            "model": s("DeepSeek or OpenAI model, default deepseek-flash"),
-           "mode": s("full (default) or outline — outline runs step 1 only, fast")},
+           "mode": s("full (default) or outline — outline runs step 1 only, fast"),
+           "plotting": s("true to generate figures with the matplotlib plotting agent, default false")},
           ["raw_materials_dir", "output_dir"]),
         t("paper_orchestra_status", "Check a PaperOrchestra job started by "
            "paper_orchestra: last log lines, whether outline.json / "
@@ -125,6 +128,10 @@ PO_ROOT = WORKSPACE
                 "--writer_model_name", model,
                 "--reflection_model_name", model,
                 "--research_cutoff", cutoff]
+        # Patch 13 (2026-12-01): matplotlib plotting for DeepSeek/OpenAI.
+        plotting = (args.get("plotting") or "false").strip().lower() in ("true", "1", "yes")
+        if plotting and mode == "full":
+            cmd += ["--use_plotting", "true", "--plotting_model_name", model]
         try:
             with open(log_path, "wb") as lf:
                 proc = subprocess.Popen(
