@@ -1,5 +1,5 @@
 #!/bin/bash
-# PaperOrchestra resume watchdog (Patch 9, 2026-11-30; Patch 12, 2026-12-01).
+# PaperOrchestra resume watchdog (Patch 9, 2026-11-30; Patch 12, 2026-12-01; Patch 13 addendum, 2026-12-01).
 #
 # VM replacement kills long runs; this script does NOT keep a process alive.
 # Instead, every invocation checks each output dir and relaunches only the
@@ -15,6 +15,10 @@
 #   Set PO_RAW_MATERIALS_DIR / PO_RESEARCH_CUTOFF in the caller's
 #   environment when resuming a run that did not use the defaults
 #   (test_materials / 2026-11).
+#   Set PO_USE_PLOTTING=true (+ PO_PLOTTING_MODEL, default deepseek-flash)
+#   when the run was launched with --use_plotting, so a relaunch keeps
+#   generating figures (Patch 13 addendum); without it a resumed run would
+#   silently skip the plotting phase if it had not completed yet.
 #
 # Per output dir, one of:
 #   DONE       final_paper.pdf exists (>=1KB) -> attempt counter reset
@@ -117,11 +121,16 @@ for out in "${DIRS[@]}"; do
   echo "$attempts" > "$attempts_file"
   run_log="$PO_DIR/watchdog-$name.log"
   cd "$PO_DIR" || exit 2
+  plot_args=()
+  if [ "${PO_USE_PLOTTING:-false}" = "true" ]; then
+    plot_args=(--use_plotting true --plotting_model_name "${PO_PLOTTING_MODEL:-deepseek-flash}")
+  fi
   PYTHONUNBUFFERED=1 nohup ./run_po.sh \
     --raw_materials_dir "${PO_RAW_MATERIALS_DIR:-test_materials}" \
     --latex_template_dir templates/cvpr2025 \
     --output_dir "$out_abs" \
     --research_cutoff "${PO_RESEARCH_CUTOFF:-2026-11}" --resume \
+    "${plot_args[@]}" \
     >> "$run_log" 2>&1 &
   new_pid=$!
   echo "RELAUNCHED $name attempt $attempts/$MAX_ATTEMPTS pid=$new_pid log=$run_log"
