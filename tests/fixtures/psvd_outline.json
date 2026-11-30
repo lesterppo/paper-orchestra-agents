@@ -1,0 +1,60 @@
+{
+  "plotting_plan": [
+    {
+      "figure_id": "fig_conceptual_dissociation_spleen_liver_stiffness",
+      "title": "Conceptual Dissociation Between Spleen and Liver Stiffness in PSVD Versus Cirrhosis",
+      "plot_type": "diagram",
+      "data_source": "both",
+      "objective": "Schematic diagram illustrating the proposed high-spleen/low-liver stiffness dissociation in PSVD versus lower-spleen/high-liver stiffness in compensated cirrhosis, annotated with median SSM/LSM values and SSM/LSM ratio from experimental_log.md.",
+      "aspect_ratio": "16:9"
+    },
+    {
+      "figure_id": "fig_primary_auroc_forest_comparison",
+      "title": "Primary AUROC Comparison Across SPLEN-PSVD and Individual Tests",
+      "plot_type": "plot",
+      "data_source": "experimental_log.md",
+      "objective": "Horizontal forest plot with bar markers showing AUROC and 95% CI for SPLEN-PSVD, SSM, LSM, FIB-4, and APRI; highlights full-score improvement over all single tests.",
+      "aspect_ratio": "16:9"
+    },
+    {
+      "figure_id": "fig_validation_and_centre_robustness",
+      "title": "Internal Validation and Centre-Specific AUROC Summary",
+      "plot_type": "plot",
+      "data_source": "experimental_log.md",
+      "objective": "Grouped bar chart or dot plot comparing apparent AUROC, bootstrap optimism-corrected AUROC, temporal-split test AUROC, and centre A/B AUROCs to demonstrate robustness.",
+      "aspect_ratio": "16:9"
+    },
+    {
+      "figure_id": "fig_ablation_component_auroc",
+      "title": "Ablation of SPLEN-PSVD Components",
+      "plot_type": "plot",
+      "data_source": "experimental_log.md",
+      "objective": "Bar chart of AUROC for full SPLEN-PSVD and leave-one-component-out variants, plus SSM/LSM ratio alone, showing the dominant contribution of SSM and incremental value of other variables.",
+      "aspect_ratio": "16:9"
+    },
+    {
+      "figure_id": "fig_youden_cutoff_clinical_metrics",
+      "title": "Clinical Performance at the Youden-Optimal Cutoff",
+      "plot_type": "plot",
+      "data_source": "experimental_log.md",
+      "objective": "Bar chart of sensitivity, specificity, PPV, and NPV at score cutoff >=0.42, illustrating diagnostic trade-off and clinical utility.",
+      "aspect_ratio": "4:3"
+    },
+    {
+      "figure_id": "fig_subgroup_sensitivity_forest",
+      "title": "Subgroup and Sensitivity Analysis AUROCs",
+      "plot_type": "plot",
+      "data_source": "experimental_log.md",
+      "objective": "Forest plot of AUROC estimates for immunological disease, varices, SSM imputation, exclusion of non-selective beta-blockers, and centre A/B subgroups to show consistency.",
+      "aspect_ratio": "16:9"
+    },
+    {
+      "figure_id": "fig_failure_mode_diagram",
+      "title": "Observed Failure Modes of SPLEN-PSVD",
+      "plot_type": "diagram",
+      "data_source": "experimental_log.md",
+      "objective": "Diagram summarizing false-negative mechanisms (low SSM/mild portal hypertension; steatosis raising LSM) and false-positive mechanisms (high SSM with marked splenomegaly; portal-vein thrombosis) to explain misclassification.",
+      "aspect_ratio": "16:9"
+    }
+  ]
+}
