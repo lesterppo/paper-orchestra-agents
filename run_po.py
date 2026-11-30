@@ -25,9 +25,13 @@ Backends (default is DeepSeek):
 - OpenAI: gpt/o1/o3 models, api.openai.com.
 
 Gemini is NOT supported by this integration: no Gemini backend is wired
-in, and the plotting agent (PaperBanana) is Gemini-only, so this launcher
-rejects Gemini model names with a clear error instead of failing deep
-inside a run. Plotting (--use_plotting) is also rejected.
+in, and the upstream plotting agent (PaperBanana) is Gemini-only, so this
+launcher rejects Gemini model names with a clear error instead of failing
+deep inside a run. Plotting (--use_plotting) works for DeepSeek/OpenAI
+models via the matplotlib plotting agent (Patch 13): the LLM writes a
+matplotlib script per figure, it is executed locally, and the PNG is
+verified with PIL. --use_plotting with a Gemini plotting model is
+rejected.
 
 Usage:
   python3 run_po.py check
@@ -209,10 +213,21 @@ def _reject_unsupported_models(args) -> int:
     if "--use_plotting" in args:
         val = args[args.index("--use_plotting") + 1].lower()
         if val in ("true", "1", "yes"):
-            print("ERROR: --use_plotting true is not supported here: the "
-                  "plotting agent (PaperBanana) is Gemini-only and unpatched. "
-                  "Run without plotting and supply figures in raw_materials/figures/.")
-            return 2
+            # Patch 13: plotting is allowed when every requested model
+            # is DeepSeek/OpenAI (matplotlib agent). A Gemini model
+            # anywhere in the request is already rejected by the loop
+            # above; re-check explicitly so the error names plotting.
+            for m in _requested_models(args):
+                if not _is_supported_model(m):
+                    print(
+                        "ERROR: --use_plotting true needs DeepSeek/OpenAI "
+                        f"models; {m} is a Gemini model and the Gemini "
+                        "plotting agent (PaperBanana) is not supported by "
+                        "this integration. Use deepseek-flash (default) or "
+                        "an OpenAI model for "
+                        "--writer/--reflection/--plotting_model_name."
+                    )
+                    return 2
     return 0
 
 
@@ -234,6 +249,18 @@ def main(argv) -> int:
     for flag in ("--writer_model_name", "--reflection_model_name"):
         if flag not in args:
             args += [flag, DEFAULT_MODEL]
+    # Patch 13: --use_plotting defaults the plotting model to the
+    # writer model (deepseek-flash unless --writer_model_name says
+    # otherwise) so callers need not repeat the flag.
+    if "--use_plotting" in args:
+        val = args[args.index("--use_plotting") + 1].lower()
+        if val in ("true", "1", "yes") and "--plotting_model_name" not in args:
+            writer = (
+                args[args.index("--writer_model_name") + 1]
+                if "--writer_model_name" in args
+                else DEFAULT_MODEL
+            )
+            args += ["--plotting_model_name", writer]
     env = model_env(args)
     return subprocess.run([VENV_PY, CLI] + args, env=env).returncode
 
