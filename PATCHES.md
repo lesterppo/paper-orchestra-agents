@@ -373,3 +373,155 @@ paper from the wrong study.
   the same way, with a `PO_TEMPLATE_DIR` variable).
 - Verified 2026-12-01: `bash -n` clean; `--dry-run` on the two
   completed PSVD dirs reports DONE for both (no launch).
+
+## Patch 13 — matplotlib plotting for DeepSeek/OpenAI (2026-12-01)
+
+Upstream plotting is PaperBanana (`methods/agents/plotting_agent.py` +
+`utils/paper_banana_utils.py`): a Gemini image model draws each figure
+and a Gemini critic revises it visually. Gemini is not supported by this
+integration (no Gemini backend is wired in — on a Muse VM the
+`custom.gemini` surrogate is refused with 403), so `--use_plotting` was
+rejected outright. This patch adds a matplotlib plotting path for
+DeepSeek/OpenAI models; the Gemini path is untouched
+(`paper_writer_with_plotting.py`, `paper_banana_utils.py` unmodified).
+
+### New agent — `methods/agents/matplotlib_plotting_agent.py`
+
+`MatplotlibPlottingAgent(model_name, max_critic_rounds=3).run(
+outline_json_path, raw_materials_dir, output_filepath)` mirrors the
+upstream `PlottingAgent.run` interface: it reads `plotting_plan` from
+the outline (`figure_id`, `title`, `plot_type`, `data_source`,
+`objective`, `aspect_ratio`), renders each figure in parallel
+(`ThreadPoolExecutor(max_workers=3)`), and returns a list of dicts
+with `figure_id`, `title`, `task_name`, `description`, `caption`,
+`aspect_ratio` and, on success, `image_path` (`figures/<id>.png`).
+PNGs go to `<dirname(output_filepath)>/figures/<id>.png` and
+`plotting_results.json` is written beside them — with NO image bytes
+inside (upstream carries base64 until save time).
+
+Per figure, the agent asks the LLM (via `call_llm_with_contents`
+with `identity_parse`, so the reply stays verbatim code) to write ONE
+self-contained matplotlib script: `matplotlib.use("Agg")` first, save
+to the exact PNG path, no `plt.show()`, no network. The script runs
+as a subprocess (`sys.executable`, cwd = figures dir,
+`MPLBACKEND=Agg`, 120 s timeout); the PNG is verified (exists, >1 KB,
+opens with PIL). On failure the traceback goes back to the LLM for a
+fix, up to `max_critic_rounds` rounds. Every attempt's script is kept
+under `<figures_dir>/.scripts/<id>_try<N>.py`. The caption is one more
+text call from the figure description + raw content (no image input).
+
+### No-invented-data rule (the point of this agent)
+
+The script may ONLY use numbers that appear verbatim in the raw
+materials. For a `plot` figure whose data is absent, the LLM must
+reply with exactly `SKIP: <reason>` instead of code, and the figure is
+skipped (result carries `skipped: True` + `skip_reason`, no
+`image_path`) rather than plotted from guessed values. `diagram`
+figures are schematics drawn with matplotlib patches/annotations from
+the plan description, with no numeric claims beyond the raw materials.
+
+### Code-execution trust note
+
+Model-generated matplotlib code is executed locally in a subprocess.
+It is screened against a blocklist before it runs (no `subprocess`,
+`os.system`, `socket`, `urllib`, `requests`, `__import__`, `eval`,
+`exec`); a hit counts as a failed attempt and the fix prompt names
+the forbidden construct. This is the same trust level as the
+pipeline's LaTeX execution (model-written .tex is compiled by
+pdflatex). The 120 s timeout bounds a hung script.
+
+### Writer phase — `methods/paper_writer.py` Step 2.5
+
+`write_single_paper(..., use_plotting=False,
+plotting_model_name="deepseek-flash")`. When `use_plotting`, a new
+phase runs between literature and section writing: if
+`is_openai_model(plotting_model_name)` the matplotlib agent runs with
+`output_filepath=<base_dir>/plotting_results.json`; its PNGs are
+copied into `latex_writeup/figures/` and `figures/info.json` is
+written as `[{"name", "caption"}]` — the exact shape the section
+agent reads (`_format_figures_context` / the `figures_list` prompt
+input; verified by reading `section_writing_agent.py`). A Gemini
+plotting model raises a clear error pointing at
+`paper_writer_with_plotting.py`. Resume: if `plotting_results.json`
+is valid JSON and every listed `image_path` exists as a >1 KB PNG,
+the agent is skipped but `info.json` is still (re)written, so a kill
+between the agent and the write recovers; a missing/empty results
+file with a non-empty plan re-runs the agent. Checkpoint
+`"plotting"` is written to `resume_state.json`. With
+`use_plotting=False` nothing changes.
+
+### CLI + launcher
+
+- `paper_writing_cli.py`: `--use_plotting` now routes by model.
+  DeepSeek/OpenAI `--plotting_model_name` → `paper_writer.py` with
+  `use_plotting=True` (banner "WITH PLOTTING (matplotlib)");
+  Gemini → the existing `paper_writer_with_plotting` call,
+  byte-for-byte unchanged. Footgun: the CLI's upstream default
+  `--plotting_model_name` is Gemini, so calling the CLI directly
+  with `--use_plotting` and no plotting-model flag routes to the
+  Gemini path — always go through `run_po.py` (which injects the
+  writer model) or pass `--plotting_model_name` explicitly.
+- `run_po.py`: `--use_plotting true` is allowed when all requested
+  models are DeepSeek/OpenAI, still rejected for Gemini models, and
+  when `--plotting_model_name` is absent it is injected as the writer
+  model (`deepseek-flash` by default). The plotting model's key is
+  already resolved by `_requested_models` (it lists the flag).
+
+### Known limits
+
+- **No visual critic.** Fix rounds are code-level (traceback-driven);
+  the agent never looks at the PNG it produced. A visual critic is
+  possible in principle — the content-refinement formatting review
+  already sends page images to DeepSeek and gets usable feedback (the
+  PSVD Muse log shows `[VLM] Found formatting issues` from a
+  deepseek-flash call), which proves DeepSeek accepts image input on
+  this path — but it is not wired into this agent.
+- **Diagrams are schematic matplotlib drawings**, not AI-generated
+  art: boxes, arrows and annotations from the plan description.
+- **Supplied figures are not listed in `info.json`.** When
+  `use_plotting` is on, `info.json` lists only generated figures —
+  the same as the Gemini path. User-supplied figures in
+  `raw_materials/figures/` are still copied into `latex_writeup/figures/`
+  but the section agent is not told about them (pre-existing upstream
+  behaviour, unchanged).
+
+### Verification
+
+- Offline (2026-12-01): `tests/test_matplotlib_plotting.py`
+  (mocked LLM, real PSVD outline + materials) passes 5/5 assertions
+  — 6/7 PNGs render and open with PIL, SKIP works, fix round
+  recovers, writer helper is idempotent, blocklist holds — plus
+  `py_compile` on all touched files and routing checks for the
+  CLI/launcher. The test is self-contained: `tests/fixtures/` bundles
+  the PSVD outline plan and materials, so it runs in a fresh checkout
+  without the live-run output dirs.
+- Live (2026-12-01, GI meta-analysis, real data from the author's own
+  vonoprazan dual vs bismuth quadruple H. pylori meta-analysis,
+  DeepSeek `deepseek-flash`, cvpr2025): Muse run — 586,267 bytes, 16
+  pages, 5 figures embedded (ITT forest, adverse-event forest,
+  duration subgroup, sensitivity forest, study-selection flow);
+  Hermes run — 796,007 bytes, 14 pages, 7 figures embedded (incl. a
+  funnel plot and a GRADE summary figure). Key numbers verbatim in
+  both PDFs (pooled RR 1.036 [0.997–1.076], p = 0.068; AE RR 0.447
+  [0.378–0.53]). Both finished on the first attempt, zero relaunches.
+  The GI materials are NOT shipped in this repo (unpublished data) —
+  see `docs/TEST-RECORD.md`.
+
+## Patch 13 addendum — watchdog + Hermes tool keep plotting on (2026-12-01)
+
+Two follow-ups found while live-testing Patch 13 on the GI runs:
+
+- `watchdog.sh`: a relaunch did not pass `--use_plotting`, so a run
+  killed before the plotting phase would resume and silently produce
+  a figure-less paper (the resume skip only fires if plotting already
+  completed). The relaunch now adds `--use_plotting true
+  --plotting_model_name ${PO_PLOTTING_MODEL:-deepseek-flash}` when
+  `PO_USE_PLOTTING=true` is set in the caller's environment. Set it
+  in the watchdog cron alongside `PO_RAW_MATERIALS_DIR` /
+  `PO_RESEARCH_CUTOFF` for any run launched with `--use_plotting`
+  (see `cron/paper-orchestra-watchdog.md`).
+- Hermes tool (`hermes/paper_orchestra_tools.py`, `paper_orchestra`):
+  gained an optional `plotting` argument (default false); when true
+  (full mode only) it appends `--use_plotting true
+  --plotting_model_name <model>` to the launch command. The GI Hermes
+  run used it and produced 7 figures.
