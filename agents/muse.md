@@ -49,8 +49,10 @@ paper count in the log) → `latex_writeup/raw_draft_paper.tex` →
 `content_refinement_workdir/` → `final_paper.pdf`.
 
 Inputs: raw materials dir with `idea_sparse.md` + `experimental_log.md`.
-Without plotting, put figures in `<raw>/figures/` or compilation may
-fail. Templates: `templates/cvpr2025`, `templates/iclr2025`.
+To generate figures, pass `--use_plotting true` (Patch 13, matplotlib
+agent; the plotting model defaults to the writer model). Without
+plotting, put figures in `<raw>/figures/` or compilation may fail.
+Templates: `templates/cvpr2025`, `templates/iclr2025`.
 
 ## 4. Resume after an interruption
 
