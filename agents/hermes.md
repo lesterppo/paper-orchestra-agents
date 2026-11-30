@@ -21,7 +21,8 @@ You get two tools:
   once. Arguments: `raw_materials_dir`, `output_dir` (both under the
   workspace root), `template` (`cvpr2025` / `iclr2025`, default
   `cvpr2025`), `model` (default `deepseek-flash`), `mode` (`full` /
-  `outline`).
+  `outline`), `plotting` (`true` to generate figures with the
+  matplotlib agent, Patch 13; full mode only, default false).
 - `paper_orchestra_status` — last log lines, whether `outline.json` /
   `final_paper.pdf` exist, and whether the process is still running.
   Arguments: `job_id`, `output_dir`.
