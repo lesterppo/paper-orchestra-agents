@@ -241,6 +241,511 @@ index f449b11..c0b9a04 100644
              model_name=self.model_name,
              contents=[user_prompt, json.dumps(context_payload)],
              generation_configs={"system_instruction": writer_system_prompt},
+diff --git a/methods/agents/matplotlib_plotting_agent.py b/methods/agents/matplotlib_plotting_agent.py
+new file mode 100644
+index 0000000..007fb85
+--- /dev/null
++++ b/methods/agents/matplotlib_plotting_agent.py
+@@ -0,0 +1,499 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Matplotlib-based plotting agent (LOCAL PATCH 13, 2026-12-01).
++
++Upstream PaperOrchestra plots with PaperBanana (``methods/agents/
++plotting_agent.py`` + ``utils/paper_banana_utils.py``), which is
++Gemini-only: it generates figures with an image model and critiques
++them visually. Gemini is unusable from this VM sandbox, so that path
++cannot run here.
++
++This agent is the DeepSeek/OpenAI replacement. Instead of an image
++model it asks the text LLM to write ONE self-contained matplotlib
++script per figure, executes the script in a subprocess, and verifies
++the PNG with PIL. There is no visual critic — DeepSeek cannot see the
++image — so critique is code-level: a failed run feeds the traceback
++back to the LLM for a fix, up to ``max_critic_rounds`` rounds.
++
++Anti-fabrication rule (the point of this agent): the script may only
++use numbers that appear verbatim in the raw materials. If a ``plot``
++figure needs data that is absent from the materials, the LLM must
++reply ``SKIP: <reason>`` instead of code, and the figure is skipped
++(no image, no invented numbers) rather than plotted from guessed
++values. ``diagram`` figures are schematics drawn with matplotlib
++patches/annotations from the plan description, with no numeric claims
++beyond the raw materials.
++
++Trust note: model-generated matplotlib code is executed locally in a
++subprocess (timeout 120 s, ``MPLBACKEND=Agg``, no display). The code
++is screened against a small blocklist (no subprocess/network/eval)
++before it runs; this is the same trust level as the pipeline's LaTeX
++execution (model-written .tex is compiled by pdflatex). Every attempt's
++script is kept under ``<figures_dir>/.scripts/`` for debugging.
++"""
++
++import concurrent.futures
++import json
++import os
++import os.path as osp
++import re
++import subprocess
++import sys
++import traceback
++
++from PIL import Image
++
++from utils.common_utils import load_md_file
++from utils.llm_backend_utils import call_llm_with_contents, identity_parse
++
++# Substrings that must never appear in model-generated plot code.
++# Checked before a script is written to disk; a hit counts as a failed
++# attempt and the fix prompt tells the model the construct is forbidden.
++_CODE_BLOCKLIST = (
++    "subprocess",
++    "os.system",
++    "socket",
++    "urllib",
++    "requests",
++    "__import__",
++    "eval(",
++    "exec(",
++)
++
++# figsize (inches) per outline aspect_ratio, matching the 16:9 / 4:3
++# plans the outline agent emits; anything else gets a square default.
++_FIGSIZE_BY_ASPECT = {
++    "16:9": (10.0, 5.6),
++    "4:3": (8.0, 6.0),
++    "1:1": (7.0, 7.0),
++}
++
++_CODE_SYSTEM_INSTRUCTION = (
++    "You are a precise data-visualisation programmer. You write short, "
++    "self-contained Python scripts that use matplotlib to render exactly "
++    "one figure. You never invent data."
++)
++
++
++def _gather_raw_content(fig_plan, raw_materials_dir):
++    """Raw-material text for one figure (same matching logic as upstream
++    ``process_single_figure``: by ``data_source``, fallback to the two
++    standard files)."""
++    data_source_str = (fig_plan.get("data_source") or "").lower()
++    raw_content = ""
++    try:
++        filenames = os.listdir(raw_materials_dir)
++    except OSError:
++        filenames = []
++    for filename in filenames:
++        if not filename.endswith(".md"):
++            continue
++        match = False
++        filename_lower = filename.lower()
++        if "idea" in data_source_str and "idea" in filename_lower:
++            match = True
++        if "experiment" in data_source_str and "experiment" in filename_lower:
++            match = True
++        if match or filename_lower in data_source_str:
++            filepath = osp.join(raw_materials_dir, filename)
++            raw_content += f"\n--- {filename} ---\n"
++            raw_content += load_md_file(filepath) or ""
++    if not raw_content:
++        for filename in ["experimental_log.md", "idea_sparse.md"]:
++            filepath = osp.join(raw_materials_dir, filename)
++            if osp.exists(filepath):
++                raw_content += f"\n--- {filename} ---\n"
++                raw_content += load_md_file(filepath) or ""
++    return raw_content
++
++
++def _clean_figure_id(figure_id):
++    """Filesystem-safe id: lowercase, spaces to underscores, anything
++    outside [a-z0-9_-] dropped (upstream only lowercases/spaces)."""
++    clean = (figure_id or "figure").replace(" ", "_").lower()
++    clean = re.sub(r"[^a-z0-9_\-]", "", clean)
++    return clean or "figure"
++
++
++def _extract_code(text):
++    """Pull a Python script out of an LLM reply: a ```python fenced
++    block if present, else a bare ``` block, else the whole reply."""
++    if not text:
++        return ""
++    m = re.search(r"```python\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
++    if m:
++        return m.group(1).strip()
++    m = re.search(r"```\s*(.*?)```", text, re.DOTALL)
++    if m:
++        return m.group(1).strip()
++    return text.strip()
++
++
++def _check_code_blocklist(code):
++    """Return the first forbidden substring found in code, else None."""
++    for banned in _CODE_BLOCKLIST:
++        if banned in code:
++            return banned
++    return None
++
++
++def _verify_png(png_path, min_bytes=1024):
++    """True iff the PNG exists, is non-trivial, and opens with PIL."""
++    try:
++        if not osp.isfile(png_path) or osp.getsize(png_path) < min_bytes:
++            return False
++        with Image.open(png_path) as img:
++            img.verify()
++        return True
++    except Exception:
++        return False
++
++
++def _call_llm_text(prompt, model_name, system_instruction=None):
++    """One text call through the unified router; returns the raw string.
++
++    ``identity_parse`` keeps the model reply verbatim (the default
++    parser would try to extract JSON, which a Python script is not).
++    """
++    resp = call_llm_with_contents(
++        [prompt],
++        model_name,
++        result_parsing_func=identity_parse,
++        generation_configs={
++            "system_instruction": system_instruction or _CODE_SYSTEM_INSTRUCTION
++        },
++        check_parsed_response_not_none=True,
++    )
++    return resp.get("parsed_response") or resp.get("raw_response") or ""
++
++
++def _code_prompt(fig_plan, task_name, raw_content, png_path, figsize):
++    title = fig_plan.get("title", "")
++    objective = fig_plan.get("objective", "")
++    aspect_ratio = fig_plan.get("aspect_ratio", "16:9")
++    if task_name == "plot":
++        data_rule = (
++            "DATA RULE — the figure may ONLY use numbers that appear verbatim "
++            "in the raw materials below. If the numbers this figure needs are "
++            "NOT in the raw materials, do NOT guess, interpolate, or invent "
++            "values: reply with exactly one line:\n"
++            "SKIP: <one-line reason why the data is missing>\n"
++            "and nothing else. A skipped figure is far better than a "
++            "fabricated one."
++        )
++    else:
++        data_rule = (
++            "DATA RULE — draw the schematic with matplotlib patches, arrows "
++            "and annotations from the description below. Do not add numeric "
++            "claims beyond the numbers that appear verbatim in the raw "
++            "materials; label only what the description states."
++        )
++    return f"""Write ONE self-contained Python script that renders this figure with matplotlib and saves it as a PNG.
++
++Figure: {title}
++Figure type: {task_name} (plot = data chart, diagram = schematic)
++Objective: {objective}
++Aspect ratio: {aspect_ratio} — use figsize={figsize} inches.
++Save the PNG to exactly this path: {png_path}
++
++{data_rule}
++
++Script requirements:
++- Start with: import matplotlib; matplotlib.use("Agg"); then import matplotlib.pyplot as plt (and numpy/pandas only if needed).
++- Save with plt.savefig(r"{png_path}", dpi=150, bbox_inches="tight") and nothing else after it.
++- No plt.show(). No network access (no urllib/requests/socket). No subprocess, os.system, eval, or exec. No reading or writing any file except the PNG above.
++- Use a clean, readable style: labelled axes with units where the materials give them, a legend if there are multiple series, and a title.
++- Reply with ONLY the Python code in a single ```python fenced block (or the single line SKIP: ... for a plot whose data is missing).
++
++Raw materials (the ONLY source of numbers for this figure):
++{raw_content}
++"""
++
++
++def _fix_prompt(fig_plan, task_name, png_path, figsize, prev_code, error_text, banned=None):
++    title = fig_plan.get("title", "")
++    reason = (
++        f"The previous script used a forbidden construct ({banned}); "
++        "remove it and achieve the same figure without it."
++        if banned
++        else "The previous script failed to run; fix the error below."
++    )
++    return f"""The matplotlib script for figure "{title}" did not produce a valid PNG. {reason}
++
++Figure type: {task_name}.
++Save the PNG to exactly this path: {png_path}
++Use figsize={figsize} inches. Same rules as before: matplotlib.use("Agg") first, save with plt.savefig(r"{png_path}", dpi=150, bbox_inches="tight"), no plt.show(), no network, no subprocess/os.system/eval/exec, and ONLY numbers that appear verbatim in the raw materials (if the data is missing, reply with exactly one line: SKIP: <reason>).
++
++Previous script:
++```python
++{prev_code}
++```
++
++Error (stdout + stderr from the failed run):
++{error_text}
++
++Reply with ONLY the corrected Python code in a single ```python fenced block (or the single line SKIP: ...).
++"""
++
++
++def _caption_prompt(fig_plan, task_name, raw_content):
++    title = fig_plan.get("title", "")
++    objective = fig_plan.get("objective", "")
++    return f"""Write a one-paragraph figure caption for a research paper.
++
++Figure: {title}
++Figure type: {task_name}
++Objective: {objective}
++
++The caption must say what the figure shows, using ONLY the information in the raw materials below. Do not add numbers, claims, or interpretations that are not in the raw materials. Reply with ONLY the caption text, no fences, no preamble.
++
++Raw materials:
++{raw_content}
++"""
++
++
++def process_single_figure(
++    fig_plan,
++    raw_materials_dir,
++    figures_dir,
++    model_name="deepseek-flash",
++    max_critic_rounds=3,
++):
++    """Render one figure from the outline plan. Returns a result dict
++    with figure_id/title/task_name/description/caption/aspect_ratio and,
++    on success, image_path (relative ``figures/<id>.png``). On skip
++    (missing data, or all attempts failed) the dict carries
++    ``skipped: True`` + ``skip_reason`` and NO image_path, so the
++    writer's info.json filter drops it."""
++    fig_id = fig_plan.get("figure_id", "figure")
++    fig_id_clean = _clean_figure_id(fig_id)
++    title = fig_plan.get("title", "")
++    plot_type = (fig_plan.get("plot_type") or "").lower()
++    if plot_type not in ["plot", "diagram"]:
++        task_name = "plot" if ("chart" in plot_type or "plot" in plot_type) else "diagram"
++    else:
++        task_name = plot_type
++    objective = fig_plan.get("objective", "")
++    aspect_ratio = fig_plan.get("aspect_ratio", "16:9")
++    figsize = _FIGSIZE_BY_ASPECT.get(aspect_ratio, (8.0, 8.0))
++    png_path = osp.join(figures_dir, f"{fig_id_clean}.png")
++    scripts_dir = osp.join(figures_dir, ".scripts")
++    os.makedirs(scripts_dir, exist_ok=True)
++    description = f"{title}: {objective}".strip(": ")
++
++    print(f"Processing figure: {fig_id} ({task_name})")
++    raw_content = _gather_raw_content(fig_plan, raw_materials_dir)
++
++    def _record_skip(reason):
++        print(f"[{fig_id}] SKIPPED: {reason}")
++        return {
++            "figure_id": fig_id,
++            "title": title,
++            "task_name": task_name,
++            "description": description,
++            "caption": "",
++            "aspect_ratio": aspect_ratio,
++            "skipped": True,
++            "skip_reason": reason,
++        }
++
++    def _run_attempt(code, attempt_idx):
++        """Write the script, run it, verify the PNG. Returns
++        (ok, error_text)."""
++        script_path = osp.join(scripts_dir, f"{fig_id_clean}_try{attempt_idx}.py")
++        with open(script_path, "w", encoding="utf-8") as f:
++            f.write(code)
++        env = dict(os.environ)
++        env["MPLBACKEND"] = "Agg"
++        try:
++            proc = subprocess.run(
++                [sys.executable, script_path],
++                cwd=figures_dir,
++                env=env,
++                capture_output=True,
++                text=True,
++                timeout=120,
++            )
++            out = (proc.stdout or "") + (proc.stderr or "")
++            if proc.returncode != 0:
++                return False, f"exit {proc.returncode}:\n{out[-4000:]}"
++        except subprocess.TimeoutExpired:
++            return False, "timed out after 120 s"
++        except Exception as e:
++            return False, f"could not run script: {e}"
++        if not _verify_png(png_path):
++            return False, f"no valid PNG at {png_path} after run:\n{out[-2000:]}"
++        return True, ""
++
++    # Attempt 0: initial code. Attempts 1..max_critic_rounds: fix rounds.
++    code = None
++    last_error = ""
++    last_banned = None
++    for attempt in range(max_critic_rounds + 1):
++        try:
++            if attempt == 0:
++                reply = _call_llm_text(
++                    _code_prompt(fig_plan, task_name, raw_content, png_path, figsize),
++                    model_name,
++                )
++            else:
++                reply = _call_llm_text(
++                    _fix_prompt(
++                        fig_plan, task_name, png_path, figsize,
++                        code or "", last_error, banned=last_banned,
++                    ),
++                    model_name,
++                )
++        except Exception as e:
++            print(f"[{fig_id}] LLM call failed on attempt {attempt}: {e}")
++            traceback.print_exc()
++            return _record_skip(f"LLM call failed on attempt {attempt}: {e}")
++        if isinstance(reply, str) and reply.strip().upper().startswith("SKIP:"):
++            return _record_skip(reply.strip()[len("SKIP:"):].strip() or "data missing from raw materials")
++        code = _extract_code(reply)
++        if not code:
++            last_error = "LLM returned no code"
++            last_banned = None
++            print(f"[{fig_id}] attempt {attempt}: no code in reply")
++            continue
++        last_banned = _check_code_blocklist(code)
++        if last_banned:
++            last_error = f"forbidden construct in generated code: {last_banned}"
++            print(f"[{fig_id}] attempt {attempt}: blocked ({last_banned})")
++            continue
++        ok, last_error = _run_attempt(code, attempt)
++        last_banned = None
++        if ok:
++            print(f"[{fig_id}] PNG written: {png_path}")
++            break
++        print(f"[{fig_id}] attempt {attempt} failed: {last_error[:300]}")
++    else:
++        return _record_skip(
++            f"all {max_critic_rounds + 1} attempts failed; last error: {last_error[:500]}"
++        )
++
++    print(f"[{fig_id}] Generating caption...")
++    try:
++        caption = _call_llm_text(
++            _caption_prompt(fig_plan, task_name, raw_content),
++            model_name,
++            system_instruction=(
++                "You are a scientific editor. You write concise, factual "
++                "figure captions that describe only what is shown."
++            ),
++        )
++        caption = (caption or "").strip()
++    except Exception as e:
++        print(f"[{fig_id}] caption call failed ({e}); using objective as caption")
++        caption = objective
++    if not caption:
++        caption = objective
++
++    print(f"[{fig_id}] Figure processing complete.")
++    return {
++        "figure_id": fig_id,
++        "title": title,
++        "task_name": task_name,
++        "description": description,
++        "caption": caption,
++        "aspect_ratio": aspect_ratio,
++        "image_path": f"figures/{fig_id_clean}.png",
++        "skipped": False,
++    }
++
++
++class MatplotlibPlottingAgent:
++    """Drop-in replacement for upstream PlottingAgent, without Gemini.
++
++    ``run()`` reads ``plotting_plan`` from the outline, renders each
++    figure with :func:`process_single_figure` in parallel, writes PNGs
++    to ``<dirname(output_filepath)>/figures/`` and a ``plotting_results
++    .json`` with no image bytes inside (unlike upstream, whose results
++    carry base64 images until save time). Result shape matches upstream
++    (``image_path``, ``caption``, ``figure_id``, ``title``,
++    ``description``) plus ``skipped``/``skip_reason`` on skipped
++    figures, which carry no ``image_path``.
++    """
++
++    def __init__(self, model_name: str = "deepseek-flash", max_critic_rounds: int = 3):
++        self.model_name = model_name
++        self.max_critic_rounds = max_critic_rounds
++
++    def run(
++        self,
++        outline_json_path: str,
++        raw_materials_dir: str,
++        output_filepath: str = None,
++    ):
++        with open(outline_json_path, "r", encoding="utf-8") as f:
++            outline_data = json.load(f)
++        plotting_plan = outline_data.get("plotting_plan", []) or []
++
++        if output_filepath:
++            output_dir = osp.dirname(osp.abspath(output_filepath))
++        else:
++            import tempfile
++
++            output_dir = tempfile.mkdtemp(prefix="po_plotting_")
++        figures_dir = osp.join(output_dir, "figures")
++        os.makedirs(figures_dir, exist_ok=True)
++
++        results = []
++        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
++            futures = {
++                executor.submit(
++                    process_single_figure,
++                    plan,
++                    raw_materials_dir,
++                    figures_dir,
++                    self.model_name,
++                    self.max_critic_rounds,
++                ): plan
++                for plan in plotting_plan
++            }
++            for future in concurrent.futures.as_completed(futures):
++                try:
++                    results.append(future.result())
++                except Exception as e:
++                    plan = futures[future]
++                    print(f"[ERROR] Failed processing {plan.get('figure_id')}: {e}")
++                    traceback.print_exc()
++                    results.append(
++                        {
++                            "figure_id": plan.get("figure_id"),
++                            "title": plan.get("title", ""),
++                            "task_name": plan.get("plot_type", ""),
++                            "description": plan.get("objective", ""),
++                            "caption": "",
++                            "aspect_ratio": plan.get("aspect_ratio", "16:9"),
++                            "skipped": True,
++                            "skip_reason": f"agent exception: {e}",
++                        }
++                    )
++
++        # Deterministic order (plan order), not completion order.
++        order = {
++            _clean_figure_id(p.get("figure_id", "")): i
++            for i, p in enumerate(plotting_plan)
++        }
++        results.sort(key=lambda r: order.get(_clean_figure_id(r.get("figure_id", "")), 999))
++
++        if output_filepath:
++            with open(output_filepath, "w", encoding="utf-8") as f:
++                json.dump(results, f, indent=4)
++
++        n_ok = sum(1 for r in results if r.get("image_path"))
++        print(f"Matplotlib plotting done: {n_ok}/{len(results)} figures rendered.")
++        return results
 diff --git a/methods/agents/outline_agent.py b/methods/agents/outline_agent.py
 index 6b94ae9..11c178b 100644
 --- a/methods/agents/outline_agent.py
@@ -264,10 +769,18 @@ index 6b94ae9..11c178b 100644
              model_name=self.model_name,
          )
 diff --git a/methods/paper_writer.py b/methods/paper_writer.py
-index 8287943..fded274 100644
+index 8287943..bd72e83 100644
 --- a/methods/paper_writer.py
 +++ b/methods/paper_writer.py
-@@ -29,6 +29,48 @@ from utils.common_utils import (
+@@ -24,11 +24,97 @@ from methods.agents.outline_agent import OutlineAgent
+ from methods.agents.literature_review_agent import HybridLiteratureAgent
+ from methods.agents.section_writing_agent import SectionWritingAgent
+ from methods.agents.content_refinement_agent import ContentRefinementAgent
++from methods.agents.matplotlib_plotting_agent import MatplotlibPlottingAgent
++
++from utils.llm_backend_utils import is_openai_model
+ 
+ from utils.common_utils import (
      create_log_folder,
  )
  
@@ -290,6 +803,47 @@ index 8287943..fded274 100644
 +        return True
 +    except Exception:
 +        return False
++
++
++def _load_plotting_results(base_dir):
++    """plotting_results.json as a list, or None if missing/invalid."""
++    path = osp.join(base_dir, "plotting_results.json")
++    if not _is_valid_json_file(path):
++        return None
++    try:
++        with open(path, "r", encoding="utf-8") as f:
++            results = json.load(f)
++    except Exception:
++        return None
++    return results if isinstance(results, list) else None
++
++
++def _write_figures_info_from_results(base_dir, figures_dir, results):
++    """Copy generated PNGs into latex_writeup/figures and write
++    figures/info.json as [{"name", "caption"}] — the shape the section
++    agent reads (same as the Gemini plotting path). Only entries with an
++    image_path are listed, so skipped figures are dropped. Idempotent:
++    re-running re-copies and re-writes the same file, so a kill between
++    the agent and this write still recovers on resume."""
++    os.makedirs(figures_dir, exist_ok=True)
++    figures_info = []
++    for r in results or []:
++        image_rel = r.get("image_path")
++        if not image_rel:
++            continue
++        src = osp.join(base_dir, image_rel)
++        if not osp.isfile(src):
++            print(f" (warning: plotted image missing, not listed: {src})")
++            continue
++        dst = osp.join(figures_dir, osp.basename(src))
++        if osp.abspath(src) != osp.abspath(dst):
++            shutil.copy(src, dst)
++        figures_info.append(
++            {"name": osp.basename(src), "caption": r.get("caption", "")}
++        )
++    with open(osp.join(figures_dir, "info.json"), "w", encoding="utf-8") as f:
++        json.dump(figures_info, f, indent=4)
++    return figures_info
 +
 +
 +def _write_resume_state(base_dir, phase, extra=None):
@@ -316,11 +870,13 @@ index 8287943..fded274 100644
  
  def write_single_paper(
      base_dir,
-@@ -38,14 +80,38 @@ def write_single_paper(
+@@ -38,14 +124,44 @@ def write_single_paper(
      writer_model_name: str = "gemini-3.1-pro-preview",
      reflection_model_name: str = "gemini-3.1-pro-preview",
      research_cutoff: str = "2024-11",
 +    resume: bool = False,
++    use_plotting: bool = False,
++    plotting_model_name: str = "deepseek-flash",
  ):
 +    """Write one paper. With resume=True, completed phases are skipped.
 +
@@ -330,6 +886,10 @@ index 8287943..fded274 100644
 +      literature  -> literature_agent_output/{outline_v1.json (JSON),
 +                     updated_template.tex, references.bib,
 +                     citation_map.json (JSON)} — all four, else re-run
++      plotting    -> plotting_results.json (JSON list; every listed
++                     image_path exists as a >1KB PNG in base_dir/figures)
++                     + latex_writeup/figures/info.json — only when
++                     use_plotting=True (Step 2.5, Patch 13)
 +      section     -> latex_writeup/raw_draft_paper.tex (must be >500 B
 +                     and contain \\end{document}; a kill mid-write leaves
 +                     a truncated file, which is re-run, not trusted)
@@ -359,7 +919,7 @@ index 8287943..fded274 100644
  
      materials_dir = osp.join(base_dir, "raw_materials")
  
-@@ -65,7 +131,20 @@ def write_single_paper(
+@@ -65,7 +181,20 @@ def write_single_paper(
                  materials_dir
              ), f"Please make sure '{materials_dir}' exists!"
  
@@ -381,7 +941,7 @@ index 8287943..fded274 100644
  
              guidelines_path = osp.join(latex_writeup_dir, "guidelines.md")
              latex_template_path = osp.join(latex_writeup_dir, "template.tex")
-@@ -89,35 +168,52 @@ def write_single_paper(
+@@ -89,35 +218,52 @@ def write_single_paper(
              ), f"No experimental log file detected at '{experimental_log_file_path}'!"
  
              ###############################################################################################
@@ -458,11 +1018,63 @@ index 8287943..fded274 100644
              shutil.copy(
                  osp.join(literature_agent_output_dir, "outline_v1.json"),
                  outline_file_path,
-@@ -130,30 +226,52 @@ def write_single_paper(
+@@ -130,30 +276,104 @@ def write_single_paper(
                  osp.join(literature_agent_output_dir, "references.bib"),
                  osp.join(latex_writeup_dir, "references.bib"),
              )
 +            _write_resume_state(base_dir, "literature")
++
++            ###############################################################################################
++            # Step 2.5: Matplotlib plotting (LOCAL PATCH 13; only when
++            # use_plotting=True). Runs between literature and section
++            # writing so the section agent can reference the figures by
++            # filename + caption in latex_writeup/figures/info.json.
++            # Skip on resume if plotting_results.json is valid and every
++            # listed image exists; the info.json copy is re-done either
++            # way so a kill between the agent and the copy recovers.
++            # A Gemini plotting model raises: that path lives in
++            # methods/paper_writer_with_plotting.py.
++            if use_plotting:
++                if not is_openai_model(plotting_model_name):
++                    raise ValueError(
++                        "Plotting with a Gemini model is not supported by "
++                        "methods/paper_writer.py. The Gemini plotting path "
++                        "lives in methods/paper_writer_with_plotting.py — "
++                        "invoke it via paper_writing_cli.py --use_plotting "
++                        "with a Gemini plotting model instead."
++                    )
++                plotting_results_path = osp.join(base_dir, "plotting_results.json")
++                cached_results = _load_plotting_results(base_dir) if resume else None
++                try:
++                    with open(outline_file_path, "r", encoding="utf-8") as f:
++                        plan = json.load(f).get("plotting_plan", []) or []
++                except Exception:
++                    plan = []
++                plotting_done = (
++                    cached_results is not None
++                    and len(cached_results) > 0
++                    and all(
++                        (not r.get("image_path"))
++                        or _is_nonempty_file(osp.join(base_dir, r["image_path"]), 1000)
++                        for r in cached_results
++                    )
++                )
++                if resume and plotting_done:
++                    print(" >> RESUME: plotting_results.json complete, skipping matplotlib plotting agent.")
++                    plot_results = cached_results
++                else:
++                    if resume and cached_results is not None and len(cached_results) == 0 and plan:
++                        print(" >> RESUME: plotting_results.json empty but the plan has figures, re-running plotting agent.")
++                    plotting_agent = MatplotlibPlottingAgent(
++                        model_name=plotting_model_name, max_critic_rounds=3
++                    )
++                    plot_results = plotting_agent.run(
++                        outline_json_path=outline_file_path,
++                        raw_materials_dir=materials_dir,
++                        output_filepath=plotting_results_path,
++                    )
++                _write_figures_info_from_results(base_dir, figures_dir, plot_results)
++                _write_resume_state(base_dir, "plotting")
  
              ###############################################################################################
 -            # Step 3. Call SectionWritingAgent
@@ -524,7 +1136,7 @@ index 8287943..fded274 100644
              if os.path.exists(content_refinement_workdir):
                  shutil.rmtree(content_refinement_workdir)
              os.makedirs(content_refinement_workdir, exist_ok=True)
-@@ -179,12 +297,12 @@ def write_single_paper(
+@@ -179,12 +399,12 @@ def write_single_paper(
                  content_refinment_agent_output_pdf_path
              ), f"Content Refinement Agent failed to produce final PDF at {content_refinment_agent_output_pdf_path}!"
  
@@ -539,7 +1151,7 @@ index 8287943..fded274 100644
              succeed = True
              return True
 diff --git a/paper_writing_cli.py b/paper_writing_cli.py
-index 79d4fcc..979433b 100644
+index 79d4fcc..104ad4a 100644
 --- a/paper_writing_cli.py
 +++ b/paper_writing_cli.py
 @@ -86,6 +86,14 @@ def main():
@@ -557,7 +1169,39 @@ index 79d4fcc..979433b 100644
  
      args = parser.parse_args()
  
-@@ -169,6 +177,7 @@ def main():
+@@ -139,6 +147,31 @@ def main():
+             print("=" * 80 + "\n")
+ 
+     if args.use_plotting:
++        # LOCAL PATCH 13: route by model. DeepSeek/OpenAI plotting goes
++        # through the matplotlib agent in methods/paper_writer.py
++        # (use_plotting=True); Gemini keeps the upstream PaperBanana path
++        # in paper_writer_with_plotting.py, byte-for-byte unchanged.
++        from utils.llm_backend_utils import is_openai_model
++
++        if is_openai_model(args.plotting_model_name):
++            from methods.paper_writer import write_single_paper
++
++            print(
++                f"🚀 Starting Paper Generation (WITH PLOTTING (matplotlib)) in {base_dir}"
++            )
++            write_single_paper(
++                base_dir=base_dir,
++                latex_template_dir=args.latex_template_dir,
++                idea_filename=args.idea_filename,
++                experimental_log_filename=args.experimental_log_filename,
++                writer_model_name=args.writer_model_name,
++                reflection_model_name=args.reflection_model_name,
++                research_cutoff=args.research_cutoff,
++                resume=args.resume,
++                use_plotting=True,
++                plotting_model_name=args.plotting_model_name,
++            )
++            return
+         from methods.paper_writer_with_plotting import write_single_paper
+ 
+         print(f"🚀 Starting Paper Generation (WITH PLOTTING) in {base_dir}")
+@@ -169,6 +202,7 @@ def main():
              writer_model_name=args.writer_model_name,
              reflection_model_name=args.reflection_model_name,
              research_cutoff=args.research_cutoff,
@@ -565,6 +1209,457 @@ index 79d4fcc..979433b 100644
          )
  
  
+diff --git a/tests/fixtures/psvd_materials/experimental_log.md b/tests/fixtures/psvd_materials/experimental_log.md
+new file mode 100644
+index 0000000..4f63bb0
+--- /dev/null
++++ b/tests/fixtures/psvd_materials/experimental_log.md
+@@ -0,0 +1,88 @@
++# Experimental log
++
++> **SYNTHETIC TEST FIXTURE — every patient, number and result in this file
++> is invented for pipeline testing. It is not real clinical data and must
++> never be cited as evidence.**
++
++## Cohort
++
++Retrospective two-centre cohort, 2018–2025. n = 142: 68 biopsy-confirmed
++PSVD (VALDIG criteria), 74 compensated cirrhosis with portal hypertension
++(matched on age ±5 years and variceal status). Median age 54 years (IQR
++46–63); 58% male. PSVD aetiological associations: immunological disease
++31% (common variable immunodeficiency 12%, autoimmune disease 19%),
++drug exposure 18% (azathioprine 9%, oxaliplatin 6%, didanosine 3%),
++prothrombotic state 12%, no identified association 39%. All patients had
++SSM and LSM by FibroScan, platelet count, spleen diameter on ultrasound,
++and liver biopsy within 6 months of elastography. SSM failure rate 8%
++(11/142, mostly obesity); those patients were excluded from the primary
++analysis (sensitivity analysis with imputation in §4).
++
++## 1. Main results (primary endpoint: AUROC for PSVD vs cirrhosis)
++
++| Score / test | AUROC (95% CI) | Sensitivity | Specificity |
++|---|---:|---:|---:|
++| SPLEN-PSVD (full score) | 0.89 (0.83–0.94) | 0.85 | 0.82 |
++| SSM alone | 0.81 (0.74–0.88) | 0.79 | 0.74 |
++| LSM alone | 0.62 (0.53–0.71) | 0.66 | 0.55 |
++| FIB-4 | 0.58 (0.48–0.67) | 0.61 | 0.53 |
++| APRI | 0.55 (0.46–0.65) | 0.58 | 0.51 |
++
++SPLEN-PSVD at the Youden cutoff (score ≥ 0.42): sensitivity 0.85,
++specificity 0.82, PPV 0.81, NPV 0.86. Median SSM 46 kPa in PSVD vs
++31 kPa in cirrhosis (p < 0.001); median LSM 7.8 kPa in PSVD vs
++19.4 kPa in cirrhosis (p < 0.001). The SSM/LSM ratio was 5.9 in PSVD
++vs 1.6 in cirrhosis.
++
++## 2. Validation
++
++Bootstrap (1,000 resamples): optimism-corrected AUROC 0.87.
++Temporal split (train 2018–2023, n = 98; test 2024–2025, n = 44):
++test AUROC 0.86 (0.74–0.95), sensitivity 0.82, specificity 0.80.
++Calibration: slope 0.94, intercept 0.03 (well calibrated). No centre
++effect (AUROC 0.90 centre A, 0.87 centre B).
++
++## 3. Ablation (AUROC, full cohort)
++
++| Variant | AUROC |
++|---|---:|
++| Full SPLEN-PSVD | 0.89 |
++| Without SSM | 0.71 |
++| Without LSM | 0.85 |
++| Without platelets | 0.85 |
++| Without spleen diameter | 0.87 |
++| SSM/LSM ratio alone | 0.83 |
++
++SSM is the single most informative component; dropping it costs 0.18
++AUROC. SSM cutoff 40 kPa alone: sensitivity 0.76, specificity 0.78.
++
++## 4. Subgroups and sensitivity analyses
++
++- PSVD with immunological disease (n = 21): AUROC 0.91; without (n = 47):
++  AUROC 0.88.
++- PSVD with varices (n = 41): AUROC 0.90; without varices (n = 27):
++  AUROC 0.86.
++- SSM failures imputed (median SSM): AUROC 0.87 (vs 0.89 primary).
++- Excluding patients on non-selective beta-blockers (n = 38): AUROC 0.88.
++- Platelet count < 100 × 10⁹/L present in 63% of PSVD vs 71% of
++  cirrhosis — platelets alone do not separate the groups.
++
++## 5. Failure cases
++
++- 6/68 PSVD patients scored below the cutoff (false negatives): 4 had
++  SSM 28–35 kPa (below the 40 kPa single-test cutoff) and mild portal
++  hypertension; 2 had concurrent steatosis raising LSM and shrinking
++  the SSM/LSM dissociation.
++- 13/74 cirrhosis controls scored above the cutoff (false positives):
++  9 had SSM > 50 kPa with early (Child-Pugh A) cirrhosis and marked
++  splenomegaly; 4 had portal-vein thrombosis raising SSM.
++- Inter-operator SSM variability: ICC 0.82 (acceptable but lower than
++  LSM's 0.91).
++
++## 6. Limitations
++
++Retrospective design; no external validation cohort; SSM failure 8%;
++biopsy as reference standard is imperfect (sampling error in nodular
++regenerative hyperplasia); spectrum bias (tertiary centres, high
++pre-test probability); no data on cost-effectiveness or on the score's
++performance in PSVD without portal hypertension.
+diff --git a/tests/fixtures/psvd_materials/idea_sparse.md b/tests/fixtures/psvd_materials/idea_sparse.md
+new file mode 100644
+index 0000000..b34a36d
+--- /dev/null
++++ b/tests/fixtures/psvd_materials/idea_sparse.md
+@@ -0,0 +1,54 @@
++# Idea (sparse)
++
++> **SYNTHETIC TEST FIXTURE — every patient, number and result in this file
++> is invented for pipeline testing. It is not real clinical data and must
++> never be cited as evidence.**
++
++## Title
++
++SPLEN-PSVD: A Non-Invasive Spleen-Stiffness Score for the Diagnosis of
++Porto-Sinusoidal Vascular Disease
++
++## Problem
++
++Porto-sinusoidal vascular disease (PSVD), defined by the VALDIG consortium
++in 2019, is a vascular liver disorder that causes portal hypertension
++without cirrhosis or advanced fibrosis. Diagnosis still requires a liver
++biopsy showing specific histological lesions (obliterative portal
++venopathy, nodular regenerative hyperplasia, incomplete septal fibrosis)
++plus exclusion of cirrhosis — so diagnosis is delayed, often by years,
++and many patients are mislabelled as cryptogenic cirrhosis. Non-invasive
++tools validated in cirrhosis (liver stiffness measurement, FIB-4, APRI)
++perform poorly in PSVD, because the liver itself is barely fibrotic: the
++pathology is sinusoidal and portal-venous, not hepatocellular.
++
++## Idea
++
++In PSVD the spleen is stiff because portal pressure is high, while the
++liver is soft because there is little fibrosis. That dissociation —
++high spleen stiffness, low liver stiffness — should be diagnostic. We
++combine spleen stiffness measurement (SSM) and liver stiffness
++measurement (LSM), both by vibration-controlled transient elastography,
++with platelet count and spleen diameter into a single logistic-regression
++score, SPLEN-PSVD, and test whether it separates biopsy-confirmed PSVD
++from compensated cirrhosis with portal hypertension better than any
++single test.
++
++## Method
++
++Retrospective two-centre cohort, 2018–2025. Cases: biopsy-confirmed PSVD
++(VALDIG criteria, n = 68). Controls: compensated cirrhosis with portal
++hypertension, matched on age and variceal status (n = 74). All had SSM
++and LSM by FibroScan, full blood count, spleen diameter on ultrasound,
++and liver biopsy within 6 months of elastography. Score built by logistic
++regression (SSM, LSM, platelets, spleen diameter); internal validation by
++bootstrap (1,000 resamples) and a temporal split (2018–2023 training,
++2024–2025 test). Primary endpoint: AUROC for PSVD vs cirrhosis.
++
++## Expected contribution
++
++The first PSVD-specific non-invasive diagnostic score. If the dissociation
++holds, SPLEN-PSVD would let clinicians identify PSVD without a biopsy in
++a large fraction of patients, shorten the diagnostic delay, and avoid
++misclassification as cirrhosis (which changes prognosis, surveillance and
++transplant listing).
+diff --git a/tests/fixtures/psvd_outline.json b/tests/fixtures/psvd_outline.json
+new file mode 100644
+index 0000000..2275cd0
+--- /dev/null
++++ b/tests/fixtures/psvd_outline.json
+@@ -0,0 +1,60 @@
++{
++  "plotting_plan": [
++    {
++      "figure_id": "fig_conceptual_dissociation_spleen_liver_stiffness",
++      "title": "Conceptual Dissociation Between Spleen and Liver Stiffness in PSVD Versus Cirrhosis",
++      "plot_type": "diagram",
++      "data_source": "both",
++      "objective": "Schematic diagram illustrating the proposed high-spleen/low-liver stiffness dissociation in PSVD versus lower-spleen/high-liver stiffness in compensated cirrhosis, annotated with median SSM/LSM values and SSM/LSM ratio from experimental_log.md.",
++      "aspect_ratio": "16:9"
++    },
++    {
++      "figure_id": "fig_primary_auroc_forest_comparison",
++      "title": "Primary AUROC Comparison Across SPLEN-PSVD and Individual Tests",
++      "plot_type": "plot",
++      "data_source": "experimental_log.md",
++      "objective": "Horizontal forest plot with bar markers showing AUROC and 95% CI for SPLEN-PSVD, SSM, LSM, FIB-4, and APRI; highlights full-score improvement over all single tests.",
++      "aspect_ratio": "16:9"
++    },
++    {
++      "figure_id": "fig_validation_and_centre_robustness",
++      "title": "Internal Validation and Centre-Specific AUROC Summary",
++      "plot_type": "plot",
++      "data_source": "experimental_log.md",
++      "objective": "Grouped bar chart or dot plot comparing apparent AUROC, bootstrap optimism-corrected AUROC, temporal-split test AUROC, and centre A/B AUROCs to demonstrate robustness.",
++      "aspect_ratio": "16:9"
++    },
++    {
++      "figure_id": "fig_ablation_component_auroc",
++      "title": "Ablation of SPLEN-PSVD Components",
++      "plot_type": "plot",
++      "data_source": "experimental_log.md",
++      "objective": "Bar chart of AUROC for full SPLEN-PSVD and leave-one-component-out variants, plus SSM/LSM ratio alone, showing the dominant contribution of SSM and incremental value of other variables.",
++      "aspect_ratio": "16:9"
++    },
++    {
++      "figure_id": "fig_youden_cutoff_clinical_metrics",
++      "title": "Clinical Performance at the Youden-Optimal Cutoff",
++      "plot_type": "plot",
++      "data_source": "experimental_log.md",
++      "objective": "Bar chart of sensitivity, specificity, PPV, and NPV at score cutoff >=0.42, illustrating diagnostic trade-off and clinical utility.",
++      "aspect_ratio": "4:3"
++    },
++    {
++      "figure_id": "fig_subgroup_sensitivity_forest",
++      "title": "Subgroup and Sensitivity Analysis AUROCs",
++      "plot_type": "plot",
++      "data_source": "experimental_log.md",
++      "objective": "Forest plot of AUROC estimates for immunological disease, varices, SSM imputation, exclusion of non-selective beta-blockers, and centre A/B subgroups to show consistency.",
++      "aspect_ratio": "16:9"
++    },
++    {
++      "figure_id": "fig_failure_mode_diagram",
++      "title": "Observed Failure Modes of SPLEN-PSVD",
++      "plot_type": "diagram",
++      "data_source": "experimental_log.md",
++      "objective": "Diagram summarizing false-negative mechanisms (low SSM/mild portal hypertension; steatosis raising LSM) and false-positive mechanisms (high SSM with marked splenomegaly; portal-vein thrombosis) to explain misclassification.",
++      "aspect_ratio": "16:9"
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/tests/test_matplotlib_plotting.py b/tests/test_matplotlib_plotting.py
+new file mode 100644
+index 0000000..11d41ba
+--- /dev/null
++++ b/tests/test_matplotlib_plotting.py
+@@ -0,0 +1,224 @@
++#!/usr/bin/env python3
++"""Offline tests for Patch 13 (matplotlib plotting agent) — NO API calls.
++
++The LLM is mocked: ``methods.agents.matplotlib_plotting_agent.
++call_llm_with_contents`` is replaced with a stub that returns a fixed
++valid matplotlib script (bar chart of the PSVD AUROC values, which ARE
++in the fixture) for code prompts and a fixed caption for caption
++prompts. The agent runs against the PSVD outline (the live run's
++``test_output_psvd_muse/outline.json`` when present, else the bundled
++``tests/fixtures/psvd_outline.json`` — the same 7-figure plan) and the
++PSVD materials (``test_materials_psvd/`` when present, else the bundled
++``tests/fixtures/psvd_materials/``), writing into a temp dir. The
++matplotlib subprocess, PNG verification, fix rounds and the SKIP
++protocol are all exercised for real — only the LLM is fake.
++
++Scenarios:
++  A agent on the real PSVD plan: 6/7 PNGs render and open with PIL;
++    ``plotting_results.json`` is valid JSON with image_path + caption;
++    no image bytes inside the JSON.
++  B SKIP: the mock answers SKIP for the subgroup forest figure (its
++    numbers are not tabulated in the materials) — no PNG is produced
++    for it and its result entry carries skipped=True, no image_path.
++  C fix round: the mock returns a broken script on the first code call
++    for the ablation figure and a valid one on the fix round — the PNG
++    still lands, and both script tries are kept under .scripts/.
++  D writer helper: ``_write_figures_info_from_results`` copies only
++    entries with a real image_path into latex_writeup/figures and
++    writes info.json as [{"name", "caption"}]; skipped/missing entries
++    are dropped; re-running is idempotent.
++  E blocklist: forbidden constructs are detected, clean code passes.
++
++Run: .venv/bin/python tests/test_matplotlib_plotting.py
++"""
++import json
++import os
++import re
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
++
++from PIL import Image  # noqa: E402
++
++import methods.agents.matplotlib_plotting_agent as mpa  # noqa: E402
++import methods.paper_writer as pw  # noqa: E402
++
++HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
++# Prefer the live run's outline/materials when present (the original
++# test setup); fall back to the bundled fixtures so the test is
++# self-contained in a fresh checkout (the repo ships no live-run
++# output dirs, and setup.sh leaves the fixtures in the repo tree).
++_LIVE_OUTLINE = os.path.join(HERE, "test_output_psvd_muse", "outline.json")
++OUTLINE = _LIVE_OUTLINE if os.path.exists(_LIVE_OUTLINE) else os.path.join(
++    HERE, "tests", "fixtures", "psvd_outline.json")
++_LIVE_MATERIALS = os.path.join(HERE, "test_materials_psvd")
++MATERIALS = _LIVE_MATERIALS if os.path.isdir(_LIVE_MATERIALS) else os.path.join(
++    HERE, "tests", "fixtures", "psvd_materials")
++
++# Fixed valid script (AUROC values are verbatim from the PSVD fixture:
++# SPLEN-PSVD 0.89, SSM 0.81, LSM 0.62, FIB-4 0.58). {path} is filled
++# from the prompt's "Save the PNG to exactly this path:" line.
++VALID_SCRIPT = '''import matplotlib
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++
++labels = ["SPLEN-PSVD", "SSM", "LSM", "FIB-4"]
++values = [0.89, 0.81, 0.62, 0.58]
++fig, ax = plt.subplots(figsize=(10, 5.6))
++ax.barh(labels, values, color="#4472C4")
++ax.set_xlim(0, 1.0)
++ax.set_xlabel("AUROC")
++ax.set_title("Primary AUROC comparison")
++for i, v in enumerate(values):
++    ax.text(v + 0.02, i, f"{v:.2f}", va="center")
++plt.savefig(r"{path}", dpi=150, bbox_inches="tight")
++'''
++
++BROKEN_SCRIPT = '''```python
++import matplotlib
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++plt.bar(
++```'''
++
++_code_calls = {}
++
++
++def _figure_title(prompt):
++    m = re.search(r'figure "([^"]+)"', prompt)
++    if m:
++        return m.group(1)
++    m = re.search(r"^Figure: (.+)$", prompt, re.MULTILINE)
++    return m.group(1).strip() if m else "?"
++
++
++def _mock_call_llm(contents, model_name, **kwargs):
++    prompt = contents[0] if contents else ""
++    assert model_name == "deepseek-flash", f"unexpected model: {model_name}"
++    if "figure caption" in prompt:
++        title = _figure_title(prompt)
++        text = f"Mock caption for {title}."
++        return {"parsed_response": text, "raw_response": text}
++    # Code prompt (initial or fix round).
++    title = _figure_title(prompt)
++    if "Subgroup" in title:
++        # Simulated LLM verdict: the subgroup AUROCs are not tabulated
++        # in the raw materials, so the figure must be skipped, not
++        # plotted from invented numbers.
++        text = "SKIP: subgroup AUROCs are not tabulated in the raw materials"
++        return {"parsed_response": text, "raw_response": text}
++    n = _code_calls.get(title, 0)
++    _code_calls[title] = n + 1
++    if "Ablation" in title and n == 0:
++        # First attempt returns a broken script; the fix round must
++        # recover it (scenario C).
++        return {"parsed_response": BROKEN_SCRIPT, "raw_response": BROKEN_SCRIPT}
++    m = re.search(r"Save the PNG to exactly this path: (\S+)", prompt)
++    assert m, "mock could not find the output path in the code prompt"
++    out_path = m.group(1).rstrip(".")
++    # NOTE: .replace, not .format — the script contains f-string braces
++    # ({v:.2f}) that .format would try to interpolate.
++    code = "```python\n" + VALID_SCRIPT.replace("{path}", out_path) + "\n```"
++    return {"parsed_response": code, "raw_response": code}
++
++
++def _check_png(path):
++    assert os.path.isfile(path), f"missing PNG: {path}"
++    assert os.path.getsize(path) > 1024, f"PNG too small: {path}"
++    with Image.open(path) as img:
++        img.verify()
++
++
++def test_agent_on_psvd_plan():
++    print("== A/B/C: agent on the real PSVD outline (mocked LLM) ==")
++    mpa.call_llm_with_contents = _mock_call_llm
++    tmp = tempfile.mkdtemp(prefix="po_plot_test_")
++    out_json = os.path.join(tmp, "plotting_results.json")
++    agent = mpa.MatplotlibPlottingAgent(
++        model_name="deepseek-flash", max_critic_rounds=3
++    )
++    results = agent.run(
++        outline_json_path=OUTLINE,
++        raw_materials_dir=MATERIALS,
++        output_filepath=out_json,
++    )
++    assert len(results) == 7, f"expected 7 results, got {len(results)}"
++    with open(out_json, "r", encoding="utf-8") as f:
++        on_disk = json.load(f)
++    assert on_disk == results, "plotting_results.json does not match returned results"
++    assert "base64" not in json.dumps(on_disk), "image bytes leaked into results JSON"
++    by_id = {r["figure_id"]: r for r in results}
++    rendered = [r for r in results if r.get("image_path")]
++    assert len(rendered) == 6, f"expected 6 rendered, got {len(rendered)}"
++    for r in rendered:
++        assert r.get("caption"), f"empty caption for {r['figure_id']}"
++        _check_png(os.path.join(tmp, r["image_path"]))
++    # B: subgroup forest skipped, no image anywhere.
++    sub = by_id["fig_subgroup_sensitivity_forest"]
++    assert sub.get("skipped") is True, "subgroup figure was not skipped"
++    assert "image_path" not in sub, "skipped figure must not carry image_path"
++    assert not os.path.exists(
++        os.path.join(tmp, "figures", "fig_subgroup_sensitivity_forest.png")
++    ), "skipped figure produced a PNG"
++    assert "not tabulated" in sub.get("skip_reason", ""), "skip reason not recorded"
++    # C: ablation figure recovered on the fix round; both tries kept.
++    abl = by_id["fig_ablation_component_auroc"]
++    assert abl.get("image_path"), "ablation figure has no image after fix round"
++    scripts = os.path.join(tmp, "figures", ".scripts")
++    assert os.path.isfile(
++        os.path.join(scripts, "fig_ablation_component_auroc_try0.py")
++    ), "try0 script missing"
++    assert os.path.isfile(
++        os.path.join(scripts, "fig_ablation_component_auroc_try1.py")
++    ), "try1 (fix round) script missing"
++    print("   PASS: 6/7 rendered, 1 skipped, fix round recovered, JSON clean")
++
++
++def test_writer_helper():
++    print("== D: _write_figures_info_from_results ==")
++    tmp = tempfile.mkdtemp(prefix="po_plot_writer_")
++    base_figs = os.path.join(tmp, "figures")
++    os.makedirs(base_figs)
++    png = os.path.join(base_figs, "fig_a.png")
++    with Image.new("RGB", (10, 10), "white") as img:
++        img.save(png)
++    figs_dir = os.path.join(tmp, "latex_writeup", "figures")
++    results = [
++        {"figure_id": "fig_a", "image_path": "figures/fig_a.png",
++         "caption": "Caption A."},
++        {"figure_id": "fig_b", "skipped": True,
++         "skip_reason": "data missing"},  # no image_path
++        {"figure_id": "fig_c", "image_path": "figures/fig_c.png",
++         "caption": "Caption C."},  # image file does not exist
++    ]
++    info = pw._write_figures_info_from_results(tmp, figs_dir, results)
++    assert info == [{"name": "fig_a.png", "caption": "Caption A."}], f"info wrong: {info}"
++    with open(os.path.join(figs_dir, "info.json"), "r", encoding="utf-8") as f:
++        assert json.load(f) == info
++    assert os.path.isfile(os.path.join(figs_dir, "fig_a.png")), "PNG not copied"
++    info2 = pw._write_figures_info_from_results(tmp, figs_dir, results)
++    assert info2 == info, "helper is not idempotent"
++    print("   PASS: only the real image listed, copy + info.json idempotent")
++
++
++def test_blocklist():
++    print("== E: code blocklist ==")
++    assert mpa._check_code_blocklist("import subprocess\nx=1") == "subprocess"
++    assert mpa._check_code_blocklist("os.system('ls')") == "os.system"
++    assert mpa._check_code_blocklist("import urllib.request") == "urllib"
++    assert mpa._check_code_blocklist("eval('1+1')") == "eval("
++    assert mpa._check_code_blocklist(VALID_SCRIPT) is None
++    print("   PASS: forbidden constructs caught, clean code passes")
++
++
++def main():
++    test_agent_on_psvd_plan()
++    test_writer_helper()
++    test_blocklist()
++    print("ALL PLOTTING TESTS PASSED")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
 diff --git a/utils/llm_backend_utils.py b/utils/llm_backend_utils.py
 index b823192..5fbc69e 100644
 --- a/utils/llm_backend_utils.py
