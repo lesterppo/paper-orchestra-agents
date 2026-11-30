@@ -1,0 +1,1241 @@
+diff --git a/autoraters/agent_review.py b/autoraters/agent_review.py
+index 52aeaec..bd5e0a9 100644
+--- a/autoraters/agent_review.py
++++ b/autoraters/agent_review.py
+@@ -16,7 +16,7 @@ import os
+ import json
+ import numpy as np
+ 
+-from utils.gemini_utils import call_gemini_with_text_prompt
++from utils.llm_backend_utils import call_llm_with_text_prompt
+ 
+ # --- AGENTREVIEW SPECIFIC CONSTANTS (From role_descriptions.py) ---
+ 
+@@ -134,7 +134,7 @@ Here is the paper you are asked to review:
+         parsed_reviews = []
+         for i in range(num_review_ensemble):
+             print(f"Generating ensemble review {i + 1}/{num_review_ensemble}...")
+-            response = call_gemini_with_text_prompt(
++            response = call_llm_with_text_prompt(
+                 prompt=base_prompt,
+                 model_name=model_name,
+                 generation_configs={
+@@ -169,7 +169,7 @@ Here is the paper you are asked to review:
+             if scores:
+                 review[score] = int(round(np.mean(scores)))
+     else:
+-        response = call_gemini_with_text_prompt(
++        response = call_llm_with_text_prompt(
+             prompt=base_prompt,
+             model_name=model_name,
+             generation_configs={
+@@ -197,7 +197,7 @@ Review {i + 1}/{len(reviews)}:
+ ```
+ """
+     base_prompt = AGENTREVIEW_INSTRUCTIONS + review_text
+-    response = call_gemini_with_text_prompt(
++    response = call_llm_with_text_prompt(
+         prompt=base_prompt,
+         model_name=model,
+         generation_configs={
+diff --git a/methods/agents/content_refinement_agent.py b/methods/agents/content_refinement_agent.py
+index c9ba81d..381db6b 100644
+--- a/methods/agents/content_refinement_agent.py
++++ b/methods/agents/content_refinement_agent.py
+@@ -19,11 +19,8 @@ import shutil
+ from google.genai import types  # type: ignore
+ 
+ from utils.pdf_utils import compile_latex, load_paper, pdf_to_grid_images
+-from utils.gemini_utils import (
+-    call_gemini_with_contents,
+-    parse_gemini_json_latex_response,
+-    call_gemini_with_images,
+-)
++from utils.gemini_utils import parse_gemini_json_latex_response
++from utils.llm_backend_utils import call_llm_with_contents, call_llm_with_images
+ 
+ from autoraters.agent_review import perform_review_agentreview
+ 
+@@ -162,7 +159,7 @@ Respond in JSON format with the following structure:
+ ```
+ """
+             )
+-            response_dict = call_gemini_with_images(
++            response_dict = call_llm_with_images(
+                 prompt=prompt,
+                 images=image_paths,
+                 model_name=self.model_name,
+@@ -290,7 +287,7 @@ INSTRUCTION:
+ 
+             print(" >> calling Refinement Agent...")
+             try:
+-                response_dict = call_gemini_with_contents(
++                response_dict = call_llm_with_contents(
+                     contents=[
+                         types.Part.from_bytes(
+                             data=pdf_bytes, mime_type="application/pdf"
+@@ -302,7 +299,15 @@ INSTRUCTION:
+                     result_parsing_func=parse_gemini_json_latex_response,
+                 )
+ 
+-                parsed = json.loads(response_dict["parsed_response"])
++                # LOCAL PATCH (2026-11-30): upstream did
++                # json.loads(response_dict["parsed_response"]) here, but the
++                # parser already returns a dict, so json.loads raised
++                # TypeError and the except below broke out of the refinement
++                # loop on iteration 1, every run, on every backend. Accept
++                # either a dict or a JSON string.
++                parsed = response_dict["parsed_response"]
++                if isinstance(parsed, str):
++                    parsed = json.loads(parsed)
+ 
+                 new_tex = parsed["latex"]
+                 if not new_tex:
+@@ -517,7 +522,7 @@ block.
+ """
+ 
+             try:
+-                response_dict = call_gemini_with_contents(
++                response_dict = call_llm_with_contents(
+                     contents=[
+                         types.Part.from_text(text=prompt),
+                     ],
+diff --git a/methods/agents/literature_review_agent.py b/methods/agents/literature_review_agent.py
+index f449b11..c0b9a04 100644
+--- a/methods/agents/literature_review_agent.py
++++ b/methods/agents/literature_review_agent.py
+@@ -25,14 +25,25 @@ from google.genai import types  # type: ignore
+ from methods.prompts.literature_review_agent import (
+     literature_review_agent_writter_prompt,
+ )
+-from utils.gemini_utils import call_gemini_with_contents, parse_gemini_latex_results
+-from utils.scholar_utils import s2_title_search
++from utils.gemini_utils import parse_gemini_latex_results
++from utils.llm_backend_utils import call_llm_with_contents, is_openai_model
++from utils.scholar_utils import s2_title_search, s2_keyword_search, s2_doi_lookup
+ 
+ 
+ class CandidatePaper(BaseModel):
+     title: str
+     year: int
+     reason: str
++    # LOCAL PATCH (2026-11-30): arXiv-backed discovery carries these so the
++    # enrichment step can verify by DOI (S2 search is 429-blocked from this
++    # VM) and fall back to the arXiv record itself.
++    doi: Optional[str] = None
++    authors: Optional[List[str]] = None
++    abstract: Optional[str] = None
++    arxiv_id: Optional[str] = None
++    # LOCAL PATCH (2026-12-01): PubMed-backed discovery carries these.
++    pmid: Optional[str] = None
++    venue: Optional[str] = None
+ 
+ 
+ class DiscoveryResult(BaseModel):
+@@ -201,9 +212,18 @@ class HybridLiteratureAgent:
+         )
+         import time
+ 
++        # LOCAL PATCH (2026-11-30): the full candidate list can exceed 200
++        # papers; enriching each sequentially at 1 s sleep + lookup time
++        # costs 6-10 min — longer than this VM's replacement window, which
++        # killed three runs mid-enrichment. Cap at 80 candidates (still far
++        # more than a related-work section cites) and shorten the sleep:
++        # the DOI-lookup endpoint is not the rate-limited search endpoint,
++        # so 0.25 s between lookups is enough.
++        all_candidates_with_tasks = all_candidates_with_tasks[:80]
++
+         for item in all_candidates_with_tasks:
+-            # wait 1s per query to avoid SS rate limits!
+-            time.sleep(1.0)
++            # wait 0.25s per query to avoid SS rate limits!
++            time.sleep(0.25)
+             self._enrich_and_register_paper(
+                 item["cand"], item["task"], registry, cutoff_date
+             )
+@@ -334,8 +354,42 @@ class HybridLiteratureAgent:
+             if norm_title in registry:
+                 return
+ 
++        # LOCAL PATCH (2026-11-30): S2 search is HTTP-429-blocked from this
++        # VM, so verify by DOI first (that endpoint answers 200), then by
++        # title search, then fall back to the candidate's own arXiv record
++        # (abstract + authors come from arXiv; citation count is 0).
++        cand_doi = getattr(cand, "doi", None) or (
++            cand.get("doi") if isinstance(cand, dict) else None
++        )
++        cand_authors = getattr(cand, "authors", None) or (
++            cand.get("authors") if isinstance(cand, dict) else None
++        )
++        cand_abstract = getattr(cand, "abstract", None) or (
++            cand.get("abstract") if isinstance(cand, dict) else None
++        )
++        # LOCAL PATCH (2026-12-01): PubMed candidates carry their journal
++        # as venue; arXiv candidates carry none, so the fallback keeps
++        # "arXiv" for them.
++        cand_venue = getattr(cand, "venue", None) or (
++            cand.get("venue") if isinstance(cand, dict) else None
++        )
+         try:
+-            s2_data = s2_title_search(cand_title, cand_year, cutoff_date)
++            s2_data = None
++            if cand_doi:
++                s2_data = s2_doi_lookup(cand_doi, cutoff_date)
++            if s2_data is None:
++                s2_data = s2_title_search(cand_title, cand_year, cutoff_date)
++            if s2_data is None and cand_abstract:
++                s2_data = {
++                    "title": cand_title,
++                    "authors": [{"name": a} for a in (cand_authors or [])],
++                    "venue": cand_venue or "arXiv",
++                    "year": cand_year,
++                    "abstract": cand_abstract,
++                    "citationCount": 0,
++                    "journal": None,
++                    "publicationDate": None,
++                }
+ 
+             if s2_data:
+                 if not self._is_paper_allowed(s2_data, cutoff_date):
+@@ -424,6 +478,34 @@ class HybridLiteratureAgent:
+         return True
+ 
+     def _discover_candidates(self, task, outline, cutoff_date) -> List[CandidatePaper]:
++        # LOCAL PATCH (2026-11-30): the Gemini path below uses Google Search
++        # grounding, which has no OpenAI equivalent. For OpenAI models,
++        # discover candidates with a Semantic Scholar keyword search instead;
++        # the existing enrichment step then verifies each title/year against
++        # the S2 index before it can enter the registry.
++        if is_openai_model(self.model_name):
++            limit = 1 if task.get("search_type") == "targeted" else 10
++            hits = s2_keyword_search(
++                task["focus"], limit=limit, cutoff_date=cutoff_date
++            )
++            return [
++                CandidatePaper(
++                    title=h["title"],
++                    year=h["year"],
++                    reason=(
++                        "arXiv/PubMed keyword search for "
++                        f"'{task['focus'][:120]}'"
++                    ),
++                    doi=h.get("doi"),
++                    authors=h.get("authors"),
++                    abstract=h.get("abstract"),
++                    arxiv_id=h.get("arxiv_id"),
++                    pmid=h.get("pmid"),
++                    venue=h.get("venue"),
++                )
++                for h in hits
++            ]
++
+         intro_plan = outline.get("intro_related_work_plan", {}).get(
+             "introduction_strategy", {}
+         )
+@@ -496,7 +578,7 @@ class HybridLiteratureAgent:
+         )
+ 
+         user_prompt = "Generate the LaTeX for Introduction and Related Work sections."
+-        response_dict = call_gemini_with_contents(
++        response_dict = call_llm_with_contents(
+             model_name=self.model_name,
+             contents=[user_prompt, json.dumps(context_payload)],
+             generation_configs={"system_instruction": writer_system_prompt},
+diff --git a/methods/agents/outline_agent.py b/methods/agents/outline_agent.py
+index 6b94ae9..11c178b 100644
+--- a/methods/agents/outline_agent.py
++++ b/methods/agents/outline_agent.py
+@@ -13,7 +13,7 @@
+ # limitations under the License.
+ 
+ from utils.common_utils import load_md_file
+-from utils.gemini_utils import call_gemini_with_contents
++from utils.llm_backend_utils import call_llm_with_contents
+ import json
+ from google.genai import types  # type: ignore
+ 
+@@ -48,7 +48,7 @@ class OutlineAgent:
+             ),
+             types.Part.from_text(text=load_md_file(conference_guidelines_file)),
+         ]
+-        response_dict = call_gemini_with_contents(
++        response_dict = call_llm_with_contents(
+             contents=contents,
+             model_name=self.model_name,
+         )
+diff --git a/methods/paper_writer.py b/methods/paper_writer.py
+index 8287943..fded274 100644
+--- a/methods/paper_writer.py
++++ b/methods/paper_writer.py
+@@ -29,6 +29,48 @@ from utils.common_utils import (
+     create_log_folder,
+ )
+ 
++import datetime
++
++
++def _is_nonempty_file(path, min_bytes=1):
++    try:
++        return osp.isfile(path) and osp.getsize(path) >= min_bytes
++    except OSError:
++        return False
++
++
++def _is_valid_json_file(path, min_bytes=2):
++    if not _is_nonempty_file(path, min_bytes):
++        return False
++    try:
++        with open(path, "r", encoding="utf-8") as f:
++            json.load(f)
++        return True
++    except Exception:
++        return False
++
++
++def _write_resume_state(base_dir, phase, extra=None):
++    """Append a phase checkpoint to base_dir/resume_state.json (atomic)."""
++    state_path = osp.join(base_dir, "resume_state.json")
++    state = {}
++    if osp.exists(state_path):
++        try:
++            with open(state_path, "r", encoding="utf-8") as f:
++                state = json.load(f)
++        except Exception:
++            state = {}
++    state[phase] = datetime.datetime.now().astimezone().isoformat()
++    if extra:
++        state.update(extra)
++    tmp_path = state_path + ".tmp"
++    try:
++        with open(tmp_path, "w", encoding="utf-8") as f:
++            json.dump(state, f, indent=2)
++        os.replace(tmp_path, state_path)
++    except Exception as e:
++        print(f" (warning: could not write resume state: {e})")
++
+ 
+ def write_single_paper(
+     base_dir,
+@@ -38,14 +80,38 @@ def write_single_paper(
+     writer_model_name: str = "gemini-3.1-pro-preview",
+     reflection_model_name: str = "gemini-3.1-pro-preview",
+     research_cutoff: str = "2024-11",
++    resume: bool = False,
+ ):
++    """Write one paper. With resume=True, completed phases are skipped.
++
++    Checkpoints (all under base_dir, all survive VM replacement because
++    base_dir lives under ~/workspace):
++      outline     -> outline.json (must parse as JSON)
++      literature  -> literature_agent_output/{outline_v1.json (JSON),
++                     updated_template.tex, references.bib,
++                     citation_map.json (JSON)} — all four, else re-run
++      section     -> latex_writeup/raw_draft_paper.tex (must be >500 B
++                     and contain \\end{document}; a kill mid-write leaves
++                     a truncated file, which is re-run, not trusted)
++      refinement  -> content_refinement_workdir/final_refined_paper.pdf,
++                     copied to final_paper.pdf
++    Without resume the original behaviour is kept exactly: latex_writeup/
++    is deleted and final_paper.pdf removed up front, everything re-runs.
++    With resume those deletions are skipped, and a re-run inside the
++    3-try loop also skips phases that completed on an earlier try.
++    """
+     latex_writeup_dir = osp.join(base_dir, "latex_writeup")
+     pdf_file = osp.join(base_dir, "final_paper.pdf")
+ 
+-    if osp.exists(latex_writeup_dir):
+-        shutil.rmtree(latex_writeup_dir)
+-    if osp.exists(pdf_file):
+-        os.remove(pdf_file)
++    if resume and _is_nonempty_file(pdf_file, min_bytes=1000):
++        print(f" >> RESUME: final_paper.pdf already exists in {base_dir}, nothing to do.")
++        return True
++
++    if not resume:
++        if osp.exists(latex_writeup_dir):
++            shutil.rmtree(latex_writeup_dir)
++        if osp.exists(pdf_file):
++            os.remove(pdf_file)
+ 
+     materials_dir = osp.join(base_dir, "raw_materials")
+ 
+@@ -65,7 +131,20 @@ def write_single_paper(
+                 materials_dir
+             ), f"Please make sure '{materials_dir}' exists!"
+ 
+-            shutil.copytree(latex_template_dir, latex_writeup_dir, dirs_exist_ok=True)
++            # Template copy: with resume, never overwrite a lit-updated
++            # template.tex. Only (re)copy when the writeup dir or its
++            # template/guidelines are missing.
++            _lit_done_pre = False
++            if resume:
++                _lit_out_pre = osp.join(base_dir, "literature_agent_output")
++                _lit_done_pre = (
++                    _is_valid_json_file(osp.join(_lit_out_pre, "outline_v1.json"))
++                    and _is_nonempty_file(osp.join(_lit_out_pre, "updated_template.tex"), 200)
++                    and _is_nonempty_file(osp.join(_lit_out_pre, "references.bib"))
++                    and _is_valid_json_file(osp.join(_lit_out_pre, "citation_map.json"))
++                )
++            if (not resume) or (not _lit_done_pre) or (not osp.exists(osp.join(latex_writeup_dir, "template.tex"))):
++                shutil.copytree(latex_template_dir, latex_writeup_dir, dirs_exist_ok=True)
+ 
+             guidelines_path = osp.join(latex_writeup_dir, "guidelines.md")
+             latex_template_path = osp.join(latex_writeup_dir, "template.tex")
+@@ -89,35 +168,52 @@ def write_single_paper(
+             ), f"No experimental log file detected at '{experimental_log_file_path}'!"
+ 
+             ###############################################################################################
+-            # Step 1: Call outline agent
+-            outline_agent = OutlineAgent(
+-                model_name=writer_model_name, cutoff_date=research_cutoff
+-            )
++            # Step 1: Call outline agent (skip on resume if outline.json is valid)
+             outline_file_path = osp.join(base_dir, "outline.json")
+-            outline_agent.run(
+-                idea_file=idea_file_path,
+-                experimental_log_file=experimental_log_file_path,
+-                latex_template_file=latex_template_path,
+-                conference_guidelines_file=guidelines_path,
+-                output_filepath=outline_file_path,
+-            )
++            if resume and _is_valid_json_file(outline_file_path):
++                print(f" >> RESUME: outline.json exists and parses, skipping outline agent.")
++            else:
++                outline_agent = OutlineAgent(
++                    model_name=writer_model_name, cutoff_date=research_cutoff
++                )
++                outline_agent.run(
++                    idea_file=idea_file_path,
++                    experimental_log_file=experimental_log_file_path,
++                    latex_template_file=latex_template_path,
++                    conference_guidelines_file=guidelines_path,
++                    output_filepath=outline_file_path,
++                )
++                if not _is_valid_json_file(outline_file_path):
++                    raise RuntimeError("Outline agent did not write a valid outline.json")
++            _write_resume_state(base_dir, "outline")
+ 
+             ###############################################################################################
+-            # Step 2: Call HybridLiteratureAgent
++            # Step 2: Call HybridLiteratureAgent (skip on resume if all 4 outputs exist)
+             literature_agent_output_dir = osp.join(base_dir, "literature_agent_output")
+-            literature_agent = HybridLiteratureAgent(
+-                idea_path=idea_file_path,
+-                experimental_log_path=experimental_log_file_path,
+-                latex_template_path=latex_template_path,
+-                conference_guidelines_path=guidelines_path,
+-                output_dir=literature_agent_output_dir,
+-                model_name=writer_model_name,
+-                max_workers=3,
+-            )
+-            literature_agent.run(
+-                outline_path=outline_file_path,
+-                cutoff_date=research_cutoff,
++            lit_done = (
++                _is_valid_json_file(osp.join(literature_agent_output_dir, "outline_v1.json"))
++                and _is_nonempty_file(osp.join(literature_agent_output_dir, "updated_template.tex"), 200)
++                and _is_nonempty_file(osp.join(literature_agent_output_dir, "references.bib"))
++                and _is_valid_json_file(osp.join(literature_agent_output_dir, "citation_map.json"))
+             )
++            if resume and lit_done:
++                print(" >> RESUME: literature outputs complete, skipping literature agent.")
++            else:
++                literature_agent = HybridLiteratureAgent(
++                    idea_path=idea_file_path,
++                    experimental_log_path=experimental_log_file_path,
++                    latex_template_path=latex_template_path,
++                    conference_guidelines_path=guidelines_path,
++                    output_dir=literature_agent_output_dir,
++                    model_name=writer_model_name,
++                    max_workers=3,
++                )
++                literature_agent.run(
++                    outline_path=outline_file_path,
++                    cutoff_date=research_cutoff,
++                )
++            # These copies are idempotent; re-do them on resume so a kill
++            # between the agent finishing and the copies still recovers.
+             shutil.copy(
+                 osp.join(literature_agent_output_dir, "outline_v1.json"),
+                 outline_file_path,
+@@ -130,30 +226,52 @@ def write_single_paper(
+                 osp.join(literature_agent_output_dir, "references.bib"),
+                 osp.join(latex_writeup_dir, "references.bib"),
+             )
++            _write_resume_state(base_dir, "literature")
+ 
+             ###############################################################################################
+-            # Step 3. Call SectionWritingAgent
++            # Step 3. Call SectionWritingAgent (skip on resume if draft is complete)
+             citation_map_path = osp.join(
+                 literature_agent_output_dir, "citation_map.json"
+             )
+-            section_writing_agent = SectionWritingAgent(
+-                outline_path=outline_file_path,
+-                template_path=osp.join(latex_writeup_dir, "template.tex"),
+-                idea_path=idea_file_path,
+-                experimental_log_path=experimental_log_file_path,
+-                citation_map_path=citation_map_path,
+-                figures_info_path=osp.join(figures_dir, "info.json"),
+-                guidelines_path=guidelines_path,
+-                model_name=writer_model_name,
+-            )
+             raw_draft_tex_path = osp.join(latex_writeup_dir, "raw_draft_paper.tex")
+-            section_writing_agent.run(output_path=raw_draft_tex_path)
++            draft_done = False
++            if _is_nonempty_file(raw_draft_tex_path, 500):
++                try:
++                    with open(raw_draft_tex_path, "r", encoding="utf-8", errors="ignore") as f:
++                        draft_done = "\\end{document}" in f.read()
++                except OSError:
++                    draft_done = False
++            if resume and draft_done:
++                print(" >> RESUME: raw_draft_paper.tex exists and is complete, skipping section agent.")
++            else:
++                section_writing_agent = SectionWritingAgent(
++                    outline_path=outline_file_path,
++                    template_path=osp.join(latex_writeup_dir, "template.tex"),
++                    idea_path=idea_file_path,
++                    experimental_log_path=experimental_log_file_path,
++                    citation_map_path=citation_map_path,
++                    figures_info_path=osp.join(figures_dir, "info.json"),
++                    guidelines_path=guidelines_path,
++                    model_name=writer_model_name,
++                )
++                section_writing_agent.run(output_path=raw_draft_tex_path)
++            _write_resume_state(base_dir, "section")
+ 
+             ###############################################################################################
+-            # Step 4: Content Reflection
++            # Step 4: Content Reflection (skip on resume if refined PDF exists)
+             content_refinement_workdir = os.path.join(
+                 base_dir, "content_refinement_workdir"
+             )
++            refined_pdf = os.path.join(content_refinement_workdir, "final_refined_paper.pdf")
++            final_pdf_path = osp.join(base_dir, "final_paper.pdf")
++            if resume and _is_nonempty_file(refined_pdf, 1000):
++                print(" >> RESUME: final_refined_paper.pdf exists, copying to final_paper.pdf.")
++                shutil.copy(refined_pdf, final_pdf_path)
++                _write_resume_state(base_dir, "refinement", {"done": True})
++                print(" >> Final PDF saved to:\n", final_pdf_path)
++                succeed = True
++                return True
++
+             if os.path.exists(content_refinement_workdir):
+                 shutil.rmtree(content_refinement_workdir)
+             os.makedirs(content_refinement_workdir, exist_ok=True)
+@@ -179,12 +297,12 @@ def write_single_paper(
+                 content_refinment_agent_output_pdf_path
+             ), f"Content Refinement Agent failed to produce final PDF at {content_refinment_agent_output_pdf_path}!"
+ 
+-            final_pdf_path = osp.join(base_dir, "final_paper.pdf")
+             print(
+                 f" >> Copying final PDF from  {content_refinment_agent_output_pdf_path} to {final_pdf_path}...\n"
+             )
+             shutil.copy(content_refinment_agent_output_pdf_path, final_pdf_path)
+             print(" >> Final PDF saved to:\n", final_pdf_path)
++            _write_resume_state(base_dir, "refinement", {"done": True})
+ 
+             succeed = True
+             return True
+diff --git a/paper_writing_cli.py b/paper_writing_cli.py
+index 79d4fcc..979433b 100644
+--- a/paper_writing_cli.py
++++ b/paper_writing_cli.py
+@@ -86,6 +86,14 @@ def main():
+         default=3,
+         help="Maximum rounds of self-correction in the plotting agent.",
+     )
++    parser.add_argument(
++        "--resume",
++        action="store_true",
++        help="Resume: skip phases whose outputs already exist in --output_dir "
++        "(outline.json, literature outputs, raw_draft_paper.tex, refined PDF). "
++        "Without this flag the run restarts from scratch. Use after a VM "
++        "replacement kills a run mid-way.",
++    )
+ 
+     args = parser.parse_args()
+ 
+@@ -169,6 +177,7 @@ def main():
+             writer_model_name=args.writer_model_name,
+             reflection_model_name=args.reflection_model_name,
+             research_cutoff=args.research_cutoff,
++            resume=args.resume,
+         )
+ 
+ 
+diff --git a/utils/llm_backend_utils.py b/utils/llm_backend_utils.py
+index b823192..5fbc69e 100644
+--- a/utils/llm_backend_utils.py
++++ b/utils/llm_backend_utils.py
+@@ -40,16 +40,132 @@ def get_llm_parser(model_name: str, return_json: bool = True) -> Callable:
+     if not return_json:
+         return identity_parse
+ 
+-    if (
+-        "gpt" in model_name.lower()
+-        or "o1" in model_name.lower()
+-        or "o3" in model_name.lower()
+-    ):
++    if is_openai_model(model_name):
+         return parse_openai_json_results
+     else:
+         return parse_gemini_json_results
+ 
+ 
++def is_openai_model(model_name: str) -> bool:
++    """True when PaperOrchestra routes this model name to the OpenAI-compatible path.
++
++    Upstream routing rule (see call_llm_with_text_prompt): a model name
++    containing gpt, o1 or o3 goes to OpenAI, everything else to Gemini.
++    LOCAL PATCH (2026-11-30): DeepSeek models are also routed here — the
++    DeepSeek API is OpenAI-compatible and served through the model-aware
++    client in utils/openai_utils.py (base_url api.deepseek.com).
++    """
++    name = (model_name or "").lower()
++    return (
++        "gpt" in name or "o1" in name or "o3" in name or "deepseek" in name
++    )
++
++
++def is_deepseek_model(model_name: str) -> bool:
++    """True for DeepSeek model names (OpenAI-compatible API, own key)."""
++    return "deepseek" in (model_name or "").lower()
++
++
++def _content_part_text(part) -> str:
++    """Plain-text payload of one contents entry (str, dict or genai Part)."""
++    if isinstance(part, str):
++        return part
++    if isinstance(part, dict):
++        return str(part.get("text") or "")
++    return str(getattr(part, "text", None) or "")
++
++
++def _content_part_pdf_text(part) -> Optional[str]:
++    """Extracted text of a PDF-bytes Part, else None."""
++    inline = getattr(part, "inline_data", None)
++    if inline is None:
++        return None
++    mime = str(getattr(inline, "mime_type", "") or "")
++    if "pdf" not in mime:
++        return None
++    try:
++        import fitz  # PyMuPDF, already a project dependency
++
++        doc = fitz.open(stream=bytes(inline.data), filetype="pdf")
++        return "\n".join(page.get_text() for page in doc)
++    except Exception as e:  # noqa: BLE001 - fall back to a placeholder
++        return f"[PDF content could not be extracted: {e}]"
++
++
++def call_llm_with_contents(
++    contents,
++    model_name: str,
++    max_retries: int = 5,
++    base_interval_sec: int = 5,
++    result_parsing_func: Optional[Callable] = None,
++    generation_configs: Optional[Dict[str, Any]] = None,
++    check_parsed_response_not_none: bool = True,
++) -> Dict[str, Any]:
++    """Unified multi-part call (the contents analogue of call_llm_with_text_prompt).
++
++    LOCAL PATCH (2026-11-30): upstream has no unified contents call, so the
++    outline, literature-review and content-refinement agents called Gemini
++    directly and a full run could never use OpenAI models. For OpenAI the
++    text parts are joined into one prompt (system_instruction becomes the
++    system prompt; Gemini-only keys such as tools/temperature are dropped)
++    and PDF-bytes parts are text-extracted first, mirroring what
++    call_llm_with_pdf already does. For Gemini the call passes through
++    unchanged (str parts are wrapped as genai text Parts).
++    """
++    parser = (
++        result_parsing_func
++        if result_parsing_func is not None
++        else get_llm_parser(model_name, True)
++    )
++    configs = dict(generation_configs) if generation_configs else {}
++
++    if is_openai_model(model_name):
++        system_prompt = configs.pop("system_instruction", None)
++        configs.pop("temperature", None)
++        configs.pop("tools", None)
++        texts, pdf_texts = [], []
++        for part in contents or []:
++            pdf_text = _content_part_pdf_text(part)
++            if pdf_text is not None:
++                pdf_texts.append(pdf_text)
++            else:
++                text = _content_part_text(part)
++                if text:
++                    texts.append(text)
++        prompt = "\n\n".join(texts)
++        if pdf_texts:
++            prompt = (
++                "Paper Content (extracted from PDF):\n"
++                + "\n\n".join(pdf_texts)
++                + "\n\nTask:\n"
++                + prompt
++            )
++        return call_openai_models_with_text_prompt(
++            prompt=prompt,
++            model_name=model_name,
++            generation_configs=configs,
++            result_parsing_func=parser,
++            check_parsed_response_not_none=check_parsed_response_not_none,
++            max_retries=max_retries,
++            base_interval_sec=base_interval_sec,
++            system_prompt=system_prompt,
++        )
++
++    gemini_contents = [
++        types.Part.from_text(text=part) if isinstance(part, str) else part
++        for part in (contents or [])
++    ]
++    return call_gemini_with_contents(
++        contents=gemini_contents,
++        model_name=model_name,
++        max_retries=max_retries,
++        base_interval_sec=base_interval_sec,
++        result_parsing_func=parser,
++        generation_configs=configs,
++        check_parsed_response_not_none=check_parsed_response_not_none,
++    )
++
++
+ def call_llm_with_text_prompt(
+     prompt: str,
+     model_name: str,
+@@ -70,11 +186,7 @@ def call_llm_with_text_prompt(
+     if generation_configs is None:
+         generation_configs = {}
+ 
+-    if (
+-        "gpt" in model_name.lower()
+-        or "o1" in model_name.lower()
+-        or "o3" in model_name.lower()
+-    ):
++    if is_openai_model(model_name):
+         system_prompt = None
+         configs_for_openai = dict(generation_configs) if generation_configs else {}
+         if "system_instruction" in configs_for_openai:
+@@ -123,11 +235,7 @@ def call_llm_with_images(
+     if generation_configs is None:
+         generation_configs = {}
+ 
+-    if (
+-        "gpt" in model_name.lower()
+-        or "o1" in model_name.lower()
+-        or "o3" in model_name.lower()
+-    ):
++    if is_openai_model(model_name):
+         system_prompt = None
+         # Copy to avoid side-effects on caller's dictionary
+         configs_for_openai = dict(generation_configs) if generation_configs else {}
+@@ -181,11 +289,7 @@ def call_llm_with_pdf(
+         else get_llm_parser(model_name, return_json)
+     )
+ 
+-    if (
+-        "gpt" in model_name.lower()
+-        or "o1" in model_name.lower()
+-        or "o3" in model_name.lower()
+-    ):
++    if is_openai_model(model_name):
+         paper_text = load_paper(pdf_path, min_size=100)
+         full_prompt = f"Paper Content:\n{paper_text}\n\nTask:\n{prompt}"
+ 
+diff --git a/utils/openai_utils.py b/utils/openai_utils.py
+index f188477..9317b44 100644
+--- a/utils/openai_utils.py
++++ b/utils/openai_utils.py
+@@ -29,15 +29,47 @@ dot_file = os.path.join(os.path.dirname(__file__), "../.env")
+ load_dotenv(dot_file)
+ 
+ _openai_client = None
++_deepseek_client = None
+ _openai_client_lock = threading.Lock()
+ 
+ 
+-def get_openai_client() -> OpenAI:
+-    """Returns a shared OpenAI client, creating it on first use.
++def is_deepseek_model(model_name: str) -> bool:
++    """True for DeepSeek model names (served through the OpenAI-compatible API)."""
++    return "deepseek" in (model_name or "").lower()
++
++
++def get_openai_client(model_name: str = None) -> OpenAI:
++    """Returns a shared OpenAI-compatible client, creating it on first use.
+ 
+     The client is created lazily so that OPENAI_API_KEY is only required when
+     an OpenAI model is actually called (e.g. Gemini-only setups don't need it).
++
++    LOCAL PATCH (2026-11-30): model-aware client. DeepSeek's API is
++    OpenAI-compatible, so deepseek* models get a client pointed at
++    https://api.deepseek.com with DEEPSEEK_API_KEY, while gpt/o1/o3 models
++    keep the default api.openai.com client. The two keys are different
++    credentials, so the clients must not be shared.
+     """
++    if is_deepseek_model(model_name):
++        global _deepseek_client
++        if _deepseek_client is None:
++            with _openai_client_lock:
++                if _deepseek_client is None:
++                    deepseek_api_key = os.environ.get("DEEPSEEK_API_KEY")
++                    if not deepseek_api_key:
++                        raise ValueError(
++                            "DEEPSEEK_API_KEY must be set to use DeepSeek models."
++                        )
++                    _deepseek_client = OpenAI(
++                        api_key=deepseek_api_key,
++                        base_url="https://api.deepseek.com",
++                        # LOCAL PATCH: bound a hung call to 120 s so one
++                        # stalled request cannot silently stall the run for
++                        # the SDK's 10-minute default; the callers retry.
++                        timeout=120,
++                    )
++        return _deepseek_client
++
+     global _openai_client
+     if _openai_client is None:
+         with _openai_client_lock:
+@@ -45,7 +77,7 @@ def get_openai_client() -> OpenAI:
+                 openai_api_key = os.environ.get("OPENAI_API_KEY")
+                 if not openai_api_key:
+                     raise ValueError("OPENAI_API_KEY must be set to use OpenAI models.")
+-                _openai_client = OpenAI(api_key=openai_api_key)
++                _openai_client = OpenAI(api_key=openai_api_key, timeout=120)
+     return _openai_client
+ 
+ 
+@@ -121,7 +153,7 @@ def call_openai_models_with_content(
+ ):
+     raw_response = None
+     parsed_response = None
+-    openai_client = get_openai_client()
++    openai_client = get_openai_client(model_name)
+ 
+     for attempt in range(max_retries):
+         try:
+diff --git a/utils/scholar_utils.py b/utils/scholar_utils.py
+index 7ecdbf1..d19baef 100644
+--- a/utils/scholar_utils.py
++++ b/utils/scholar_utils.py
+@@ -98,3 +98,416 @@ def s2_title_search(
+     except Exception as e:
+         print(f"      ⚠️ S2 Error for '{title_query}': {e}")
+         return None
++
++
++def _is_before_cutoff(publication_date, year, cutoff_str) -> bool:
++    """LOCAL PATCH helper: True when a paper predates a YYYY-MM cutoff."""
++    if not cutoff_str:
++        return True
++    try:
++        c_year, c_month = map(int, cutoff_str.split("-"))
++        cutoff_dt = datetime.datetime(c_year, c_month, 1)
++        if publication_date:
++            try:
++                return (
++                    datetime.datetime.strptime(publication_date, "%Y-%m-%d")
++                    < cutoff_dt
++                )
++            except ValueError:
++                pass
++        if year:
++            if year < c_year:
++                return True
++            if year == c_year and c_month > 1:
++                return True
++            return False
++        return True
++    except Exception:
++        return True
++
++
++def s2_doi_lookup(doi: str, cutoff_date: str = None) -> Optional[Dict]:
++    """LOCAL PATCH (2026-11-30): verify a paper by DOI on Semantic Scholar.
++
++    The S2 *search* endpoint (paper/search) returns HTTP 429 for every
++    request from this VM's egress IP, even a single polite one, while the
++    paper-lookup endpoint answers 200 (verified live 2026-11-30). So
++    discovery goes through arXiv (below) and verification through this
++    DOI lookup, which returns the same record shape as s2_title_search.
++    """
++    headers = {"X-API-KEY": S2_API_KEY} if S2_API_KEY else {}
++    try:
++        rsp = requests.get(
++            f"https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}",
++            headers=headers,
++            params={
++                "fields": "title,authors,venue,year,abstract,citationCount,journal,publicationDate"
++            },
++            timeout=10,
++        )
++        if rsp.status_code != 200:
++            print(f"      ⚠️ S2 DOI lookup HTTP {rsp.status_code} for '{doi}'")
++            return None
++        r = rsp.json()
++        if not r.get("title"):
++            return None
++        if not _is_before_cutoff(
++            r.get("publicationDate"), r.get("year"), cutoff_date
++        ):
++            return None
++        return r
++    except Exception as e:
++        print(f"      ⚠️ S2 DOI lookup error for '{doi}': {e}")
++        return None
++
++
++_ARXIV_LOCK = __import__("threading").Lock()
++_ARXIV_LAST_CALL = 0.0
++
++_STOPWORDS = frozenset(
++    "find search identify papers paper highly cited surveys review published "
++    "foundational work establishing real world importance practical cost profile "
++    "under limited resources compute constraints state art relevant task tasks "
++    "section related introduction methodology experiments conclusion appendix "
++    "content introducing research technical report model models architecture baseline "
++    "primary original must exact match best also using use used based approach "
++    "methods method results study analysis novel proposed large language standard "
++    "typical common general".split()
++)
++
++
++def _arxiv_search_query(query: str) -> str:
++    """Turn a literature-agent task string into an arXiv search_query.
++
++    Targeted tasks name a specific paper ("Hu et al. (LoRA: Low-Rank
++    Adaptation of Large Language Models)" or "... introducing 'Qwen3-4B'"):
++    search its title. Exploration tasks are prose: AND the 3 most
++    distinctive terms (hyphenated technical terms and long words score
++    highest; generic ML words are stopwords), so the query still matches.
++    """
++    import re
++
++    m = re.search(r"\(([^()]{8,120})\)\s*$", query.strip())
++    if m:
++        return f'ti:"{m.group(1)}"'
++    m = re.search(r"'([^']{4,80})'\s*$", query.strip())
++    if m:
++        return f'ti:"{m.group(1)}"'
++    words = re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", query.lower())
++    seen = set()
++    scored = []
++    for w in words:
++        if w in _STOPWORDS or w in seen:
++            continue
++        seen.add(w)
++        score = 3 if "-" in w else (2 if len(w) >= 8 else 1)
++        scored.append((score, w))
++    scored.sort(key=lambda t: (-t[0], t[1]))
++    terms = [w for _, w in scored[:3]] or words[:3]
++    if not terms:
++        return ""
++    return " AND ".join(f"all:{t}" for t in terms)
++
++
++def arxiv_keyword_search(
++    query: str, limit: int = 10, cutoff_date: str = None
++) -> List[Dict]:
++    """LOCAL PATCH (2026-11-30): keyword search on the arXiv API.
++
++    The S2 search endpoint is unusable from this VM (HTTP 429 on every
++    request from the shared egress IP, verified live), so discovery uses
++    arXiv instead: free, no key, but rate-limited to 1 request / 3 s —
++    enforced here with a module-level lock, so concurrent agent threads
++    serialize. Returns [{title, year, authors, abstract, arxiv_id, doi}];
++    the DOI lets the existing enrichment step verify the paper on S2 via
++    s2_doi_lookup (whose endpoint still answers 200).
++    """
++    import re
++    import xml.etree.ElementTree as ET
++
++    global _ARXIV_LAST_CALL
++    search_query = _arxiv_search_query(query)
++    if not search_query:
++        return []
++    with _ARXIV_LOCK:
++        wait = 3.2 - (time.time() - _ARXIV_LAST_CALL)
++        if wait > 0:
++            time.sleep(wait)
++        try:
++            rsp = requests.get(
++                "https://export.arxiv.org/api/query",
++                params={
++                    "search_query": search_query,
++                    "start": 0,
++                    "max_results": max(limit, 5),
++                    "sortBy": "relevance",
++                    "sortOrder": "descending",
++                },
++                timeout=30,
++            )
++        finally:
++            _ARXIV_LAST_CALL = time.time()
++    if rsp.status_code != 200:
++        print(f"      ⚠️ arXiv search HTTP {rsp.status_code} for '{query}'")
++        return []
++    try:
++        ns = {"a": "http://www.w3.org/2005/Atom"}
++        root = ET.fromstring(rsp.text)
++    except Exception as e:
++        print(f"      ⚠️ arXiv parse error for '{query}': {e}")
++        return []
++    out = []
++    for entry in root.findall("a:entry", ns):
++        title_el = entry.find("a:title", ns)
++        pub_el = entry.find("a:published", ns)
++        abs_el = entry.find("a:summary", ns)
++        id_el = entry.find("a:id", ns)
++        if title_el is None or not title_el.text:
++            continue
++        title = " ".join(title_el.text.split())
++        year = None
++        pub_date = None
++        if pub_el is not None and pub_el.text:
++            pub_date = pub_el.text[:10]
++            try:
++                year = int(pub_date[:4])
++            except ValueError:
++                year = None
++        if not year:
++            continue
++        if not _is_before_cutoff(pub_date, year, cutoff_date):
++            continue
++        arxiv_id = ""
++        if id_el is not None and id_el.text:
++            arxiv_id = id_el.text.rstrip("/").rsplit("/", 1)[-1]
++            # Strip the version suffix (2106.09685v2 -> 2106.09685): the
++            # versioned DOI 404s on Semantic Scholar, the bare one resolves.
++            arxiv_id = re.sub(r"v\d+$", "", arxiv_id)
++        authors = [
++            a.find("a:name", ns).text
++            for a in entry.findall("a:author", ns)
++            if a.find("a:name", ns) is not None and a.find("a:name", ns).text
++        ]
++        out.append(
++            {
++                "title": title,
++                "year": int(year),
++                "authors": authors,
++                "abstract": (
++                    " ".join((abs_el.text or "").split()) if abs_el is not None else ""
++                ),
++                "arxiv_id": arxiv_id,
++                "doi": f"10.48550/arXiv.{arxiv_id}" if arxiv_id else None,
++            }
++        )
++        if len(out) >= limit:
++            break
++    return out
++
++
++def s2_keyword_search(
++    query: str, limit: int = 10, cutoff_date: str = None
++) -> List[Dict]:
++    """LOCAL PATCH (2026-11-30): keyword search for literature discovery.
++
++    Upstream discovery relies on Gemini + Google Search grounding, which
++    has no OpenAI equivalent in this codebase. This was first implemented
++    on Semantic Scholar keyword search, but the S2 search endpoint returns
++    HTTP 429 for every request from this VM's egress IP (verified live
++    2026-11-30, even a single request), so discovery is now backed by the
++    arXiv API instead (see arxiv_keyword_search). Returns the arXiv record
++    shape [{title, year, authors, abstract, arxiv_id, doi}] for the
++    enrichment step to verify against S2 by DOI.
++
++    LOCAL PATCH (2026-12-01): clinical topics (e.g. portal sinusoidal
++    vascular disease) barely exist on arXiv, so when arXiv returns
++    nothing, fall back to PubMed (see pubmed_keyword_search). Same record
++    shape, plus pmid/venue; the enrichment step then verifies by DOI on
++    S2 as usual, or falls back to the PubMed record itself.
++    """
++    hits = arxiv_keyword_search(query, limit=limit, cutoff_date=cutoff_date)
++    if hits:
++        return hits
++    return pubmed_keyword_search(query, limit=limit, cutoff_date=cutoff_date)
++
++
++# --- PUBMED UTILS (LOCAL PATCH 2026-12-01) ---
++
++_PUBMED_LOCK = __import__("threading").Lock()
++_PUBMED_LAST_CALL = 0.0
++_PUBMED_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
++
++
++def _pubmed_get(path: str, params: Dict) -> Optional[requests.Response]:
++    """One NCBI E-utilities call, spaced >=0.4 s apart (anonymous limit
++    is 3 req/s). Returns None on any HTTP/network failure."""
++    global _PUBMED_LAST_CALL
++    with _PUBMED_LOCK:
++        wait = 0.4 - (time.time() - _PUBMED_LAST_CALL)
++        if wait > 0:
++            time.sleep(wait)
++        try:
++            rsp = requests.get(f"{_PUBMED_BASE}/{path}", params=params, timeout=30)
++        finally:
++            _PUBMED_LAST_CALL = time.time()
++    if rsp.status_code != 200:
++        print(f"      ⚠️ PubMed {path} HTTP {rsp.status_code}")
++        return None
++    return rsp
++
++
++def _pubmed_search_term(query: str) -> str:
++    """Turn a literature-agent task string into a PubMed search term.
++
++    Same parsing as _arxiv_search_query: a parenthesized title or quoted
++    name becomes a [Title] search; exploration prose becomes the 3 most
++    distinctive terms ANDed together.
++    """
++    import re
++
++    # Targeted: a parenthesized title or quoted name. Return the text
++    # verbatim, unquoted: PubMed's Automatic Term Mapping ANDs the words,
++    # while a quoted "..."[Title] phrase with punctuation (e.g. a colon)
++    # returns nothing — verified live 2026-12-01 on the VALDIG paper.
++    m = re.search(r"\(([^()]{8,120})\)\s*$", query.strip())
++    if m:
++        return m.group(1)
++    m = re.search(r"'([^']{4,80})'\s*$", query.strip())
++    if m:
++        return m.group(1)
++    words = re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", query.lower())
++    seen = set()
++    scored = []
++    for w in words:
++        if w in _STOPWORDS or w in seen:
++            continue
++        seen.add(w)
++        score = 3 if "-" in w else (2 if len(w) >= 8 else 1)
++        scored.append((score, w))
++    scored.sort(key=lambda t: (-t[0], t[1]))
++    terms = [w for _, w in scored[:3]] or words[:3]
++    if not terms:
++        return ""
++    # [Title/Abstract] keeps exploration hits on-topic: a bare AND across
++    # all fields also matches MeSH/affiliation noise.
++    return " AND ".join(f"{t}[Title/Abstract]" for t in terms)
++
++
++def pubmed_keyword_search(
++    query: str, limit: int = 10, cutoff_date: str = None
++) -> List[Dict]:
++    """Keyword search on PubMed (NCBI E-utilities, no key needed).
++
++    esearch finds PMIDs by relevance, efetch returns the full records
++    (title, authors, journal, year, abstract, DOI). Returns the same
++    record shape as arxiv_keyword_search plus pmid/venue, so the existing
++    enrichment step works unchanged: S2 DOI lookup first, then the
++    record itself.
++    """
++    import xml.etree.ElementTree as ET
++
++    term = _pubmed_search_term(query)
++    if not term:
++        return []
++    rsp = _pubmed_get(
++        "esearch.fcgi",
++        {
++            "db": "pubmed",
++            "term": term,
++            "retmax": max(limit, 5),
++            "retmode": "json",
++            "sort": "relevance",
++        },
++    )
++    if rsp is None:
++        return []
++    try:
++        pmids = rsp.json()["esearchresult"]["idlist"]
++    except Exception as e:
++        print(f"      ⚠️ PubMed esearch parse error for '{query}': {e}")
++        return []
++    if not pmids:
++        return []
++    rsp = _pubmed_get(
++        "efetch.fcgi",
++        {"db": "pubmed", "id": ",".join(pmids), "rettype": "abstract"},
++    )
++    if rsp is None:
++        return []
++    try:
++        root = ET.fromstring(rsp.text)
++    except Exception as e:
++        print(f"      ⚠️ PubMed efetch parse error for '{query}': {e}")
++        return []
++    out = []
++    for art in root.findall("PubmedArticle"):
++        med = art.find("MedlineCitation")
++        if med is None:
++            continue
++        a = med.find("Article")
++        if a is None:
++            continue
++        title_el = a.find("ArticleTitle")
++        abs_el = a.find("Abstract")
++        if title_el is None or not title_el.text:
++            continue
++        title = " ".join(title_el.text.split())
++        year = None
++        pub_date = None
++        j_issue = a.find("Journal/JournalIssue")
++        if j_issue is not None:
++            pub = j_issue.find("PubDate")
++            if pub is not None:
++                y = pub.find("Year")
++                if y is not None and y.text:
++                    try:
++                        year = int(y.text)
++                        pub_date = f"{year}-01-01"
++                    except ValueError:
++                        year = None
++        if not year:
++            continue
++        if not _is_before_cutoff(pub_date, year, cutoff_date):
++            continue
++        authors = []
++        for au in a.findall("AuthorList/Author"):
++            ln = au.find("LastName")
++            fn = au.find("ForeName")
++            if ln is not None and ln.text:
++                authors.append(
++                    f"{fn.text} {ln.text}" if fn is not None and fn.text else ln.text
++                )
++        doi = None
++        pmid = None
++        for aid in art.findall("PubmedData/ArticleIdList/ArticleId"):
++            if aid.get("IdType") == "doi":
++                doi = aid.text
++            elif aid.get("IdType") == "pubmed":
++                pmid = aid.text
++        journal_el = a.find("Journal/Title")
++        venue = (
++            " ".join(journal_el.text.split())
++            if journal_el is not None and journal_el.text
++            else "PubMed"
++        )
++        abstract = ""
++        if abs_el is not None:
++            abstract = " ".join(
++                " ".join("".join(t.itertext()).split())
++                for t in abs_el.findall("AbstractText")
++            )
++        out.append(
++            {
++                "title": title,
++                "year": int(year),
++                "authors": authors,
++                "abstract": abstract,
++                "arxiv_id": None,
++                "doi": doi,
++                "pmid": pmid,
++                "venue": venue,
++            }
++        )
++        if len(out) >= limit:
++            break
++    return out
