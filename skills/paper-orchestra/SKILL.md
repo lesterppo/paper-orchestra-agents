@@ -69,7 +69,13 @@ Templates: `templates/cvpr2025`, `templates/iclr2025`. Outputs in
   unavailable, so `--use_plotting` with a Gemini plotting model is
   rejected. No visual critic: fix rounds are code-level (traceback-
   driven), and diagrams are schematic matplotlib drawings, not
-  AI-generated art. If a watchdog relaunches a plotting run, set
+  AI-generated art. Patch 14: figures share one style block (same
+  font, sizes, palette) and forest plots use a fixed three-panel
+  layout (labels | forest | values), so text columns cannot overlap;
+  legends/footnotes go below the axes, never inside the plot. A
+  per-trial RR/CI may be computed from per-arm counts in the materials
+  (log-Woolf); pooled estimates are never computed. If a watchdog
+  relaunches a plotting run, set
   `PO_USE_PLOTTING=true` so the relaunch keeps `--use_plotting`.
 - **First draft only.** It writes up finished work; it does not design or
   run experiments. Verify every number against the experimental log and
