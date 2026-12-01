@@ -243,10 +243,10 @@ index f449b11..c0b9a04 100644
              generation_configs={"system_instruction": writer_system_prompt},
 diff --git a/methods/agents/matplotlib_plotting_agent.py b/methods/agents/matplotlib_plotting_agent.py
 new file mode 100644
-index 0000000..007fb85
+index 0000000..ee55ee0
 --- /dev/null
 +++ b/methods/agents/matplotlib_plotting_agent.py
-@@ -0,0 +1,499 @@
+@@ -0,0 +1,699 @@
 +# Copyright 2026 Google LLC
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -291,6 +291,19 @@ index 0000000..007fb85
 +before it runs; this is the same trust level as the pipeline's LaTeX
 +execution (model-written .tex is compiled by pdflatex). Every attempt's
 +script is kept under ``<figures_dir>/.scripts/`` for debugging.
++
++PATCH 14 (2026-12-01): visual audit of the 12 GI figures found text
++overlaps in 5 of them and inconsistent style across the set. Root
++cause: the model placed text columns at absolute data coordinates
++inside a single axes, with nothing guaranteeing columns do not
++collide, and every figure invented its own style. Fix is structural:
++the agent now PREPENDS a mandatory style block (shared rcParams,
++palette constants, FIGSIZE) to every script before it runs, and
++forest-type figures MUST use a three-panel GridSpec template
++(labels | forest | values, one shared y-axis) so text columns live in
++their own axes and physically cannot collide with the forest or each
++other. The model still cannot see its own output, so the visual
++re-audit after regeneration remains the gate.
 +"""
 +
 +import concurrent.futures
@@ -321,13 +334,186 @@ index 0000000..007fb85
 +    "exec(",
 +)
 +
-+# figsize (inches) per outline aspect_ratio, matching the 16:9 / 4:3
-+# plans the outline agent emits; anything else gets a square default.
++# figsize (inches) per outline aspect_ratio; anything unlisted gets
++# the (8.0, 6.0) default. Patch 14: fixed table, so sizes are
++# consistent across figures instead of invented per figure.
 +_FIGSIZE_BY_ASPECT = {
 +    "16:9": (10.0, 5.6),
++    "5:4": (8.5, 6.8),
 +    "4:3": (8.0, 6.0),
++    "3:4": (6.0, 8.0),
 +    "1:1": (7.0, 7.0),
 +}
++
++# Patch 14 — STYLE BLOCK. Prepended VERBATIM by the agent to every
++# generated script before it is written to disk (see _run_attempt),
++# so the model cannot drop or alter it. One font family, one set of
++# sizes, one palette, dpi=200. The model must use FIGSIZE and the
++# palette constants and must NOT set rcParams or its own figsize.
++# Sentinel comment lets the offline test prove the block is present
++# in every accepted script.
++_STYLE_BLOCK_TEMPLATE = """# PATCH 14 STYLE BLOCK — prepended by the agent, do not remove or modify.
++# One shared style for every figure: same font, same sizes, same palette.
++import matplotlib
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++import numpy as np
++
++FIGSIZE = {figsize!r}
++TRIAL_BLUE = "#2E6EA6"
++POOLED_RED = "#B03A2E"
++REF_GREY = "#6B7280"
++GRID_GREY = "#D1D5DB"
++VA_BLUE = "#2E6EA6"
++BQT_AMBER = "#B7791F"
++
++plt.rcParams.update({{
++    "font.family": "DejaVu Sans",
++    "figure.titlesize": 13,
++    "figure.titleweight": "bold",
++    "axes.titlesize": 13,
++    "axes.titleweight": "bold",
++    "axes.labelsize": 10,
++    "xtick.labelsize": 9,
++    "ytick.labelsize": 9,
++    "legend.fontsize": 9,
++    "figure.dpi": 200,
++    "savefig.dpi": 200,
++}})
++"""
++
++
++def _style_block_code(figsize):
++    """The Patch 14 style block for one figure's aspect ratio."""
++    return _STYLE_BLOCK_TEMPLATE.format(figsize=figsize)
++
++
++def _is_forest_figure(fig_plan):
++    """True for tabular forest-type figures: rows of label + point
++    estimate + CI + right-hand values. The outline only emits
++    plot_type "plot"/"diagram", so detection is by name: every forest
++    figure in the RoLoRA/PSVD/GI plans carries "forest" in its id,
++    title or objective."""
++    haystack = " ".join(
++        str(fig_plan.get(k) or "")
++        for k in ("figure_id", "title", "objective")
++    ).lower()
++    return "forest" in haystack
++
++
++# Patch 14 — FOREST-PLOT TEMPLATE. Three GridSpec panels sharing one
++# y-axis: labels | forest | values. Text columns live in their own
++# axes (axis off) and physically cannot collide with the forest or
++# each other — the layout that fixes the GI audit overlaps (pooled n/N
++# printed over its label, events running into RRs, RR values colliding
++# with the I-squared column). The model fills ONLY the sections
++# marked ### DATA ### and must not change the layout. {PNG_PATH} is
++# replaced with the real output path when the prompt is built.
++_FOREST_TEMPLATE = """FOREST-PLOT TEMPLATE — you MUST use this exact layout for this figure. Fill ONLY the sections marked ### DATA ###. Do NOT change the panel layout, do NOT place row text with ax.text at data coordinates inside the forest axes, and do NOT put a legend inside the plot area.
++
++```python
++import matplotlib.gridspec as gridspec
++
++# ### DATA ### — fill from the raw materials ONLY (verbatim numbers).
++TITLE = "..."                    # figure title (fig.suptitle picks up the style block's 13-pt bold)
++HEADER_LABEL = "Trial"           # header above the label column
++HEADER_VALUE = "Events (VA / BQT)  |  RR (95% CI)"   # header above the right-hand values column
++X_LABEL = "Risk ratio (95% CI)"  # axis label for the forest panel
++X_LIMITS = (0.5, 2.0)            # x-range for the forest panel (for log scale: both ends > 0)
++LOG_SCALE = True                 # True for ratio plots, False otherwise
++REFERENCE = 1.0                  # null value drawn as a vertical dashed line
++ROWS = [  # (label, estimate, lower CI, upper CI, right-hand value string) — one tuple per row
++    ("Trial A (14 d)", 1.15, 0.98, 1.34, "94/102 vs 81/101   1.15 (0.98-1.34)"),
++]
++POOLED = ("Pooled (random effects)", 1.036, 0.997, 1.076,
++          "1,128/1,259 vs 1,107/1,283   1.036 (0.997-1.076)")
++FOOTNOTE = "Heterogeneity: I2 = 41.5%. GRADE certainty: moderate."  # one short line, or "" if none
++# ### END DATA ###
++
++n = len(ROWS)
++fig = plt.figure(figsize=FIGSIZE)
++gs = gridspec.GridSpec(1, 3, width_ratios=[2.2, 1.6, 2.2], wspace=0.03, figure=fig)
++ax_lab = fig.add_subplot(gs[0, 0])
++ax_for = fig.add_subplot(gs[0, 1], sharey=ax_lab)
++ax_val = fig.add_subplot(gs[0, 2], sharey=ax_lab)
++ys = list(range(n - 1, -1, -1))
++for ax in (ax_lab, ax_for, ax_val):
++    ax.set_ylim(-1.6, n + 0.6)
++ax_lab.set_xlim(0, 1)
++ax_lab.axis("off")
++ax_val.set_xlim(0, 1)
++ax_val.axis("off")
++for (label, est, lo, hi, rhs), y in zip(ROWS, ys):
++    ax_lab.text(0.0, y, label, ha="left", va="center", fontsize=9)
++    ax_val.text(0.0, y, rhs, ha="left", va="center", fontsize=9)
++    ax_for.errorbar([est], [y], xerr=[[est - lo], [hi - est]], fmt="o",
++                    color=TRIAL_BLUE, ecolor=TRIAL_BLUE, capsize=3, ms=5)
++ax_for.axvline(REFERENCE, color=REF_GREY, lw=1, ls="--")
++if LOG_SCALE:
++    ax_for.set_xscale("log")
++    from matplotlib.ticker import ScalarFormatter
++    ax_for.xaxis.set_major_formatter(ScalarFormatter())
++ax_for.set_xlim(*X_LIMITS)
++ax_for.set_yticks([])  # row positions are not data — no y tick labels
++ax_for.tick_params(which="minor", labelbottom=False)  # log minor ticks (0.2, ..., 0.9) must stay unlabeled
++ax_for.set_xlabel(X_LABEL, fontsize=10)
++ax_for.tick_params(labelsize=9)
++ax_for.grid(True, axis="x", color=GRID_GREY, lw=0.6)
++ax_for.set_axisbelow(True)
++for spine in ("top", "right"):
++    ax_for.spines[spine].set_visible(False)
++ax_lab.text(0.0, n, HEADER_LABEL, ha="left", va="center", fontsize=9, fontweight="bold")
++ax_val.text(0.0, n, HEADER_VALUE, ha="left", va="center", fontsize=9, fontweight="bold")
++py = -1.0
++ax_lab.text(0.0, py, POOLED[0], ha="left", va="center", fontsize=9, fontweight="bold")
++ax_val.text(0.0, py, POOLED[4], ha="left", va="center", fontsize=9, fontweight="bold")
++ax_for.plot([POOLED[1]], [py], marker="D", color=POOLED_RED, ms=7)
++ax_for.errorbar([POOLED[1]], [py], xerr=[[POOLED[1] - POOLED[2]], [POOLED[3] - POOLED[1]]],
++                fmt="none", ecolor=POOLED_RED, capsize=3)
++ax_for.axhline(-0.5, color=GRID_GREY, lw=0.8)
++fig.suptitle(TITLE)
++if FOOTNOTE:
++    fig.text(0.01, 0.005, FOOTNOTE, fontsize=8, color=REF_GREY, ha="left", va="bottom")
++fig.tight_layout(rect=[0, 0.04, 1, 0.95])
++plt.savefig(r"{PNG_PATH}", dpi=200, bbox_inches="tight")
++```
++
++Layout notes for the template: the header row sits at y = n (above the
++top trial row); the pooled row sits at y = -1.0 with a separator line
++at y = -0.5; the footnote is figure text in the reserved bottom band
++(0.04 of the figure height is kept clear by the tight_layout rect),
++never over tick labels. If the figure needs a legend as well, put it
++BELOW the axes with fig.legend(loc="lower center",
++bbox_to_anchor=(0.5, -0.02), frameon=False) and keep the footnote in
++the very bottom band — legend and footnote must never share a y.
++"""
++
++# Patch 14 — ANTI-OVERLAP RULES for non-forest figures (plots and
++# diagrams). Hard rules, not suggestions: they are what the GI audit
++# showed the model gets wrong when left to guess (legend over the
++# title, annotation box over the legend box, x-label over the
++# footnote).
++_ANTI_OVERLAP_RULES = """LAYOUT RULES (hard rules — a figure that breaks them is wrong):
++- Title: fig.suptitle(...) only. Never ax.set_title. No subtitle unless the plan gives one.
++- Legend: only BELOW the axes — fig.legend(..., loc="lower center", bbox_to_anchor=(0.5, -0.02), frameon=False) — or no legend at all. NEVER ax.legend() inside the plot area, and NEVER let a legend touch the title, any data, or any other text.
++- Annotations and footnotes: fig.text(...) BELOW the axes only (y <= 0.01 in figure coordinates), never over tick labels, axis labels, or data. Keep at least 0.35 in between the x-axis label and any footnote text (the tight_layout rect below reserves that band).
++- No two text elements may share the same y in the same x-range. If a figure needs BOTH a legend and a footnote, stack them: legend in the band just below the axes, footnote in the very bottom band.
++- Do NOT build a table of values with ax.text at data coordinates. If the figure is rows of label + estimate + CI + values, it is a forest figure and the forest template applies.
++- End every script with: fig.tight_layout(rect=[0, 0.04, 1, 0.95]) (or plt.tight_layout(rect=[0, 0.04, 1, 0.95]) for single-axes figures) then plt.savefig(r"{PNG_PATH}", dpi=200, bbox_inches="tight").
++"""
++
++_STYLE_NOTE = """STYLE (enforced by the agent — a style block is automatically prepended to your script before it runs; do NOT reproduce it, do NOT set rcParams, do NOT call matplotlib.use, do NOT set your own figsize):
++- It defines FIGSIZE (from the plan's aspect ratio), the palette TRIAL_BLUE, POOLED_RED, REF_GREY, GRID_GREY, VA_BLUE, BQT_AMBER, and the shared sizes (DejaVu Sans; title 13 bold; axis labels 10; tick labels 9; footnote 8; dpi=200). Use FIGSIZE and the palette constants in your code.
++- Title with fig.suptitle(...) only. Save with plt.savefig(r"{PNG_PATH}", dpi=200, bbox_inches="tight") and nothing after it.
++"""
++
++
++def _layout_instructions(fig_plan, png_path):
++    """Patch 14 layout block for the prompt: the forest template for
++    forest figures, the anti-overlap rules otherwise."""
++    if _is_forest_figure(fig_plan):
++        return _FOREST_TEMPLATE.replace("{PNG_PATH}", png_path)
++    return _ANTI_OVERLAP_RULES.replace("{PNG_PATH}", png_path)
 +
 +_CODE_SYSTEM_INSTRUCTION = (
 +    "You are a precise data-visualisation programmer. You write short, "
@@ -440,7 +626,16 @@ index 0000000..007fb85
 +            "values: reply with exactly one line:\n"
 +            "SKIP: <one-line reason why the data is missing>\n"
 +            "and nothing else. A skipped figure is far better than a "
-+            "fabricated one."
++            "fabricated one.\n"
++            "DERIVATION ALLOWED: a per-trial risk ratio and its 95% CI may be "
++            "COMPUTED from per-arm event counts that appear in the raw "
++            "materials, using the log-Woolf formula: RR = (a/n1)/(c/n2); "
++            "SE(log RR) = sqrt(1/a - 1/n1 + 1/c - 1/n2); 95% CI = exp(log RR "
++            "± 1.96*SE). This is arithmetic on provided data, not invention "
++            "— use it whenever a forest plot needs per-trial RRs and the "
++            "materials give the counts. What you must NEVER compute: pooled "
++            "estimates (take them as given), counts, or any number with no "
++            "source in the materials."
 +        )
 +    else:
 +        data_rule = (
@@ -454,16 +649,17 @@ index 0000000..007fb85
 +Figure: {title}
 +Figure type: {task_name} (plot = data chart, diagram = schematic)
 +Objective: {objective}
-+Aspect ratio: {aspect_ratio} — use figsize={figsize} inches.
++Aspect ratio: {aspect_ratio} — the agent's style block sets FIGSIZE={figsize} inches; use FIGSIZE, do not set your own figsize.
 +Save the PNG to exactly this path: {png_path}
 +
 +{data_rule}
 +
++{_STYLE_NOTE.replace("{PNG_PATH}", png_path)}
++{_layout_instructions(fig_plan, png_path)}
 +Script requirements:
-+- Start with: import matplotlib; matplotlib.use("Agg"); then import matplotlib.pyplot as plt (and numpy/pandas only if needed).
-+- Save with plt.savefig(r"{png_path}", dpi=150, bbox_inches="tight") and nothing else after it.
++- Start with the code you write (the style block with imports is prepended automatically — do NOT repeat it, do NOT import matplotlib.use again).
 +- No plt.show(). No network access (no urllib/requests/socket). No subprocess, os.system, eval, or exec. No reading or writing any file except the PNG above.
-+- Use a clean, readable style: labelled axes with units where the materials give them, a legend if there are multiple series, and a title.
++- Use a clean, readable style: labelled axes with units where the materials give them, a legend only if there are multiple series (below the axes, never inside the plot area), and a title via fig.suptitle.
 +- Reply with ONLY the Python code in a single ```python fenced block (or the single line SKIP: ... for a plot whose data is missing).
 +
 +Raw materials (the ONLY source of numbers for this figure):
@@ -483,9 +679,10 @@ index 0000000..007fb85
 +
 +Figure type: {task_name}.
 +Save the PNG to exactly this path: {png_path}
-+Use figsize={figsize} inches. Same rules as before: matplotlib.use("Agg") first, save with plt.savefig(r"{png_path}", dpi=150, bbox_inches="tight"), no plt.show(), no network, no subprocess/os.system/eval/exec, and ONLY numbers that appear verbatim in the raw materials (if the data is missing, reply with exactly one line: SKIP: <reason>).
++Use FIGSIZE={figsize} inches (the style block is prepended automatically — do NOT reproduce it, do NOT set rcParams or your own figsize). Same rules as before: save with plt.savefig(r"{png_path}", dpi=200, bbox_inches="tight"), no plt.show(), no network, no subprocess/os.system/eval/exec, and ONLY numbers that appear verbatim in the raw materials (per-trial RRs/CIs computed from given counts via the log-Woolf formula are allowed; if the data is missing, reply with exactly one line: SKIP: <reason>).
 +
-+Previous script:
++{_layout_instructions(fig_plan, png_path)}
++Previous script (your code only — the style block is added by the agent, do not re-add it):
 +```python
 +{prev_code}
 +```
@@ -536,7 +733,7 @@ index 0000000..007fb85
 +        task_name = plot_type
 +    objective = fig_plan.get("objective", "")
 +    aspect_ratio = fig_plan.get("aspect_ratio", "16:9")
-+    figsize = _FIGSIZE_BY_ASPECT.get(aspect_ratio, (8.0, 8.0))
++    figsize = _FIGSIZE_BY_ASPECT.get(aspect_ratio, (8.0, 6.0))
 +    png_path = osp.join(figures_dir, f"{fig_id_clean}.png")
 +    scripts_dir = osp.join(figures_dir, ".scripts")
 +    os.makedirs(scripts_dir, exist_ok=True)
@@ -560,10 +757,13 @@ index 0000000..007fb85
 +
 +    def _run_attempt(code, attempt_idx):
 +        """Write the script, run it, verify the PNG. Returns
-+        (ok, error_text)."""
++        (ok, error_text). Patch 14: the agent prepends the mandatory
++        style block to the model's code before writing, so the shared
++        fonts/palette/FIGSIZE are in every script that runs."""
 +        script_path = osp.join(scripts_dir, f"{fig_id_clean}_try{attempt_idx}.py")
++        full_code = _style_block_code(figsize) + "\n" + code
 +        with open(script_path, "w", encoding="utf-8") as f:
-+            f.write(code)
++            f.write(full_code)
 +        env = dict(os.environ)
 +        env["MPLBACKEND"] = "Agg"
 +        try:
@@ -1432,10 +1632,10 @@ index 0000000..2275cd0
 \ No newline at end of file
 diff --git a/tests/test_matplotlib_plotting.py b/tests/test_matplotlib_plotting.py
 new file mode 100644
-index 0000000..11d41ba
+index 0000000..353981b
 --- /dev/null
 +++ b/tests/test_matplotlib_plotting.py
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,417 @@
 +#!/usr/bin/env python3
 +"""Offline tests for Patch 13 (matplotlib plotting agent) — NO API calls.
 +
@@ -1466,6 +1666,15 @@ index 0000000..11d41ba
 +    writes info.json as [{"name", "caption"}]; skipped/missing entries
 +    are dropped; re-running is idempotent.
 +  E blocklist: forbidden constructs are detected, clean code passes.
++  F (Patch 14) style block: every script the agent writes under
++    .scripts/ carries the Patch 14 style block (sentinel comment +
++    palette constants); forest figures' code prompts contain the
++    GridSpec template, non-forest figures' do not.
++  G (Patch 14) forest template: a template-shaped script (three-panel
++    GridSpec, FIGSIZE + palette constants, suptitle, tight_layout
++    rect, savefig dpi=200) renders a real PNG for a subgroup forest
++    whose numbers ARE in the inline materials, and the prompt that
++    produced it carried the forest template.
 +
 +Run: .venv/bin/python tests/test_matplotlib_plotting.py
 +"""
@@ -1521,6 +1730,8 @@ index 0000000..11d41ba
 +```'''
 +
 +_code_calls = {}
++# title -> bool: did this figure's code prompt carry the forest template?
++_prompts_had_forest_template = {}
 +
 +
 +def _figure_title(prompt):
@@ -1540,6 +1751,7 @@ index 0000000..11d41ba
 +        return {"parsed_response": text, "raw_response": text}
 +    # Code prompt (initial or fix round).
 +    title = _figure_title(prompt)
++    _prompts_had_forest_template[title] = "FOREST-PLOT TEMPLATE" in prompt
 +    if "Subgroup" in title:
 +        # Simulated LLM verdict: the subgroup AUROCs are not tabulated
 +        # in the raw materials, so the figure must be skipped, not
@@ -1611,6 +1823,185 @@ index 0000000..11d41ba
 +        os.path.join(scripts, "fig_ablation_component_auroc_try1.py")
 +    ), "try1 (fix round) script missing"
 +    print("   PASS: 6/7 rendered, 1 skipped, fix round recovered, JSON clean")
++    # F (prompt routing): forest figures got the GridSpec template,
++    # non-forest figures did not.
++    assert _prompts_had_forest_template.get(
++        "Primary AUROC Comparison Across SPLEN-PSVD and Individual Tests"
++    ) or any(
++        v for k, v in _prompts_had_forest_template.items() if "AUROC Comparison" in k
++    ), "forest figure prompt lacked the template"
++    assert any(
++        v for k, v in _prompts_had_forest_template.items()
++        if "Subgroup and Sensitivity" in k
++    ), "subgroup forest prompt lacked the template"
++    assert not any(
++        v for k, v in _prompts_had_forest_template.items()
++        if "Validation and Centre" in k or "Conceptual Dissociation" in k
++    ), "non-forest figure prompt wrongly carried the template"
++    print("   PASS (F-routing): forest prompts carry the template, others do not")
++
++
++def test_style_block_in_scripts():
++    """F (Patch 14): every script the agent accepted and wrote under
++    .scripts/ carries the style block (sentinel + palette + FIGSIZE).
++    Reuses the temp dir of scenario A via a fresh minimal run so the
++    check is self-contained."""
++    print("== F: style block present in every written script ==")
++    mpa.call_llm_with_contents = _mock_call_llm
++    tmp = tempfile.mkdtemp(prefix="po_plot_style_")
++    out_json = os.path.join(tmp, "plotting_results.json")
++    agent = mpa.MatplotlibPlottingAgent(
++        model_name="deepseek-flash", max_critic_rounds=3
++    )
++    agent.run(
++        outline_json_path=OUTLINE,
++        raw_materials_dir=MATERIALS,
++        output_filepath=out_json,
++    )
++    scripts = os.path.join(tmp, "figures", ".scripts")
++    written = [f for f in os.listdir(scripts) if f.endswith(".py")]
++    assert written, "no scripts were written"
++    for name in written:
++        with open(os.path.join(scripts, name), "r", encoding="utf-8") as f:
++            code = f.read()
++        assert "# PATCH 14 STYLE BLOCK" in code, f"no style block in {name}"
++        assert "TRIAL_BLUE" in code and "POOLED_RED" in code, (
++            f"palette constants missing in {name}"
++        )
++        assert "FIGSIZE = " in code, f"FIGSIZE missing in {name}"
++    print(f"   PASS: style block in all {len(written)} written scripts")
++
++
++# Fixed template-shaped forest script (Patch 14): three-panel
++# GridSpec, FIGSIZE + palette constants from the style block,
++# suptitle, tight_layout rect, savefig dpi=200. Numbers are verbatim
++# from the inline materials below (GI meta-analysis subgroup RRs:
++# 14-day 1.06 [1.012-1.11], 10-day 0.997 [0.952-1.044], pooled 1.036
++# [0.997-1.076]). {path} is filled from the prompt's output path.
++FOREST_SCRIPT = '''import matplotlib.gridspec as gridspec
++
++TITLE = "Subgroup forest: 14-day vs 10-day VA dual therapy"
++HEADER_LABEL = "Subgroup"
++HEADER_VALUE = "Trials  |  RR (95% CI)"
++X_LABEL = "Risk ratio (95% CI)"
++X_LIMITS = (0.9, 1.2)
++LOG_SCALE = True
++REFERENCE = 1.0
++ROWS = [
++    ("14-day (6 trials)", 1.06, 1.012, 1.11, "6  |  1.06 (1.012-1.11)"),
++    ("10-day (3 trials)", 0.997, 0.952, 1.044, "3  |  0.997 (0.952-1.044)"),
++]
++POOLED = ("Pooled (random effects)", 1.036, 0.997, 1.076,
++          "9  |  1.036 (0.997-1.076)")
++FOOTNOTE = "Test for subgroup differences: p = 0.066."
++
++n = len(ROWS)
++fig = plt.figure(figsize=FIGSIZE)
++gs = gridspec.GridSpec(1, 3, width_ratios=[2.2, 1.6, 2.2], wspace=0.03, figure=fig)
++ax_lab = fig.add_subplot(gs[0, 0])
++ax_for = fig.add_subplot(gs[0, 1], sharey=ax_lab)
++ax_val = fig.add_subplot(gs[0, 2], sharey=ax_lab)
++ys = list(range(n - 1, -1, -1))
++for ax in (ax_lab, ax_for, ax_val):
++    ax.set_ylim(-1.6, n + 0.6)
++ax_lab.set_xlim(0, 1)
++ax_lab.axis("off")
++ax_val.set_xlim(0, 1)
++ax_val.axis("off")
++for (label, est, lo, hi, rhs), y in zip(ROWS, ys):
++    ax_lab.text(0.0, y, label, ha="left", va="center", fontsize=9)
++    ax_val.text(0.0, y, rhs, ha="left", va="center", fontsize=9)
++    ax_for.errorbar([est], [y], xerr=[[est - lo], [hi - est]], fmt="o",
++                    color=TRIAL_BLUE, ecolor=TRIAL_BLUE, capsize=3, ms=5)
++ax_for.axvline(REFERENCE, color=REF_GREY, lw=1, ls="--")
++if LOG_SCALE:
++    ax_for.set_xscale("log")
++    from matplotlib.ticker import ScalarFormatter
++    ax_for.xaxis.set_major_formatter(ScalarFormatter())
++ax_for.set_xlim(*X_LIMITS)
++ax_for.set_yticks([])  # row positions are not data — no y tick labels
++ax_for.tick_params(which="minor", labelbottom=False)  # log minor ticks (0.2, ..., 0.9) must stay unlabeled
++ax_for.set_xlabel(X_LABEL, fontsize=10)
++ax_for.tick_params(labelsize=9)
++ax_for.grid(True, axis="x", color=GRID_GREY, lw=0.6)
++ax_for.set_axisbelow(True)
++for spine in ("top", "right"):
++    ax_for.spines[spine].set_visible(False)
++ax_lab.text(0.0, n, HEADER_LABEL, ha="left", va="center", fontsize=9, fontweight="bold")
++ax_val.text(0.0, n, HEADER_VALUE, ha="left", va="center", fontsize=9, fontweight="bold")
++py = -1.0
++ax_lab.text(0.0, py, POOLED[0], ha="left", va="center", fontsize=9, fontweight="bold")
++ax_val.text(0.0, py, POOLED[4], ha="left", va="center", fontsize=9, fontweight="bold")
++ax_for.plot([POOLED[1]], [py], marker="D", color=POOLED_RED, ms=7)
++ax_for.errorbar([POOLED[1]], [py], xerr=[[POOLED[1] - POOLED[2]], [POOLED[3] - POOLED[1]]],
++                fmt="none", ecolor=POOLED_RED, capsize=3)
++ax_for.axhline(-0.5, color=GRID_GREY, lw=0.8)
++fig.suptitle(TITLE)
++if FOOTNOTE:
++    fig.text(0.01, 0.005, FOOTNOTE, fontsize=8, color=REF_GREY, ha="left", va="bottom")
++fig.tight_layout(rect=[0, 0.04, 1, 0.95])
++plt.savefig(r"{path}", dpi=200, bbox_inches="tight")
++'''
++
++_forest_prompt = {}
++
++
++def _mock_forest_llm(contents, model_name, **kwargs):
++    prompt = contents[0] if contents else ""
++    if "figure caption" in prompt:
++        text = "Mock caption for the subgroup forest."
++        return {"parsed_response": text, "raw_response": text}
++    _forest_prompt["prompt"] = prompt
++    m = re.search(r"Save the PNG to exactly this path: (\S+)", prompt)
++    assert m, "mock could not find the output path in the code prompt"
++    out_path = m.group(1).rstrip(".")
++    code = "```python\n" + FOREST_SCRIPT.replace("{path}", out_path) + "\n```"
++    return {"parsed_response": code, "raw_response": code}
++
++
++def test_forest_template_renders():
++    """G (Patch 14): a template-shaped forest script renders a real
++    PNG, the prompt carried the forest template, and the executed
++    script contains the style block + template markers."""
++    print("== G: forest template renders ==")
++    mpa.call_llm_with_contents = _mock_forest_llm
++    tmp = tempfile.mkdtemp(prefix="po_plot_forest_")
++    mats = os.path.join(tmp, "materials")
++    os.makedirs(mats)
++    with open(os.path.join(mats, "experimental_log.md"), "w", encoding="utf-8") as f:
++        f.write(
++            "# Experimental log (GI meta-analysis, real numbers)\n\n"
++            "14-day VA dual (6 trials): RR 1.06 (95% CI 1.012-1.11).\n"
++            "10-day VA dual (3 trials): RR 0.997 (95% CI 0.952-1.044).\n"
++            "Test for subgroup differences: p = 0.066.\n"
++            "Pooled RR 1.036 (95% CI 0.997-1.076).\n"
++        )
++    figs_dir = os.path.join(tmp, "figures")
++    os.makedirs(figs_dir)
++    plan = {
++        "figure_id": "fig_test_subgroup_forest",
++        "title": "Test Subgroup Forest Plot",
++        "plot_type": "plot",
++        "aspect_ratio": "16:9",
++        "objective": "Forest plot of 14-day vs 10-day subgroup RRs and the pooled RR.",
++        "data_source": "experimental_log.md",
++    }
++    result = mpa.process_single_figure(
++        plan, mats, figs_dir, model_name="deepseek-flash", max_critic_rounds=3
++    )
++    assert result.get("image_path"), f"forest figure failed: {result}"
++    assert "FOREST-PLOT TEMPLATE" in _forest_prompt["prompt"], (
++        "forest prompt did not carry the template"
++    )
++    assert "GridSpec" in _forest_prompt["prompt"], "template missing GridSpec"
++    _check_png(os.path.join(tmp, result["image_path"]))
++    script = os.path.join(figs_dir, ".scripts", "fig_test_subgroup_forest_try0.py")
++    with open(script, "r", encoding="utf-8") as f:
++        code = f.read()
++    assert "# PATCH 14 STYLE BLOCK" in code, "style block missing in forest script"
++    assert "GridSpec" in code and "TRIAL_BLUE" in code, "template markers missing"
++    assert "fig.suptitle" in code, "template must use fig.suptitle"
++    print("   PASS: forest template renders, prompt + script carry the fix")
 +
 +
 +def test_writer_helper():
@@ -1652,6 +2043,8 @@ index 0000000..11d41ba
 +
 +def main():
 +    test_agent_on_psvd_plan()
++    test_style_block_in_scripts()
++    test_forest_template_renders()
 +    test_writer_helper()
 +    test_blocklist()
 +    print("ALL PLOTTING TESTS PASSED")
