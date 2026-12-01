@@ -127,7 +127,10 @@ PO_ROOT = WORKSPACE
                 "--output_dir", str(out_p),
                 "--writer_model_name", model,
                 "--reflection_model_name", model,
-                "--research_cutoff", cutoff]
+                "--research_cutoff", cutoff,
+                "--resume"]  # Patch 14 (2026-12-01): resume is a no-op on a
+        # fresh dir and lets a relaunch of the same dir pick up where a
+        # killed run stopped.
         # Patch 13 (2026-12-01): matplotlib plotting for DeepSeek/OpenAI.
         plotting = (args.get("plotting") or "false").strip().lower() in ("true", "1", "yes")
         if plotting and mode == "full":
