@@ -75,6 +75,32 @@ run used `--research_cutoff 2026-11`; the Hermes run used `2026-12`
 (a one-month difference set by the Hermes agent) — the literature
 searched is effectively the same.
 
+## Deep test 3b — GI meta-analysis, regenerated with Patch 14 (2026-12-01)
+
+Same materials and runs as Deep test 3, regenerated after a visual
+audit found overlapping text in 5 of 12 figures (see `PATCHES.md`,
+Patch 14). The regeneration re-ran only the plotting phase (resume
+skipped outline/literature/section) plus refinement, with the Patch 14
+style block + three-panel forest template. A first regeneration
+attempt skipped 3 forest plots — the model treated computing
+per-trial RRs from the given counts as forbidden re-derivation — so
+the agent now authorizes log-Woolf computation from given counts
+(Patch 14 addendum) and the previously skipped figures rendered.
+
+| Run | PDF | Pages | Figures | Finished (HKT) |
+|---|---|---|---|---|
+| Muse | 681,666 bytes | 15 | 5 | ~09:09 |
+| Hermes | 926,904 bytes | 15 | 7 | ~09:22 |
+
+Re-audit of all 12 new figures: **0 overlaps**. Minor leftovers, not
+regenerated again: log axes show only the "1.0" tick label; 2-row
+figures have empty vertical space; the Muse sensitivity plot dropped
+the I² column; the Hermes GRADE figure lost its table. Both runs
+needed 5 watchdog relaunches (VM replacements mid-refinement).
+Key numbers unchanged and verbatim in both PDFs: pooled ITT RR 1.036
+(95% CI 0.997–1.076, p = 0.068); adverse-event RR 0.447 (95% CI
+0.378–0.53).
+
 ## What was NOT verified
 
 - Plotting (`--use_plotting`): verified by Deep test 3 (Patch 13
