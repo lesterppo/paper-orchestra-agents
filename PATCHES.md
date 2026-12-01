@@ -3,7 +3,7 @@
 Upstream: https://github.com/google-research/paper-orchestra (Apache-2.0),
 pinned commit `d9bae997e793a015ed38bb1605be9eb58c00284f`. The patches
 live in this repo as one diff, `patches/paper-orchestra-agents.patch`
-(9 modified files), applied by `setup.sh`, which verifies it applies
+(9 modified + 5 new files), applied by `setup.sh`, which verifies it applies
 cleanly before continuing. They were developed and verified on a Muse
 VM in 2026-11-30 – 2026-12-01 (see `docs/TEST-RECORD.md`); the
 integration generalizes the credential handling so any agent can use
@@ -525,3 +525,38 @@ Two follow-ups found while live-testing Patch 13 on the GI runs:
   (full mode only) it appends `--use_plotting true
   --plotting_model_name <model>` to the launch command. The GI Hermes
   run used it and produced 7 figures.
+
+## Patch 14 — structural fix for overlapping text + inconsistent figure style (2026-12-01)
+
+### Audit findings (visual audit of all 12 GI figures, by the agent)
+Text overlapped in 5 of 12 figures; style was inconsistent across the set:
+- Muse primary ITT forest: pooled-row "1,128/1,259" printed on top of its label; bottom annotation over the x-axis ticks; trial n/N values run into trial names ("(14 d)94/102").
+- Muse AE forest: header "Events, VA dual/BQT" collides with "RR (95% CI)"; every row's events and RR collide ("30/158 / 68/1580.44"); pooled row "154/717 / 352/0.1847".
+- Muse sensitivity forest: RR values collide with the I² column ("1.006 (0.965–1.049)0%"); "favours" labels overlap x-axis tick numbers; huge empty middle gap.
+- Hermes funnel plot: Egger's annotation box overlaps the legend box, text runs through each other and is clipped.
+- Hermes sensitivity forest: legend overlaps the TITLE. Hermes subgroup forest: "Overall (random effects)9" — the count collides with the label. Hermes AE forest: x-label "Risk ratio (log scale)" collides with the footnote.
+- Style: title centered vs left-aligned, different sizes, subtitles present/absent, at least three different trial blues, pooled markers red vs dark slate, GRADE figure introduces orange, legend inside plot vs below axes.
+- Clean (do not break): both study-selection flow diagrams, the GRADE summary, Muse duration-subgroup interval plot.
+
+### Root cause
+The agent let the model place text columns at absolute data coordinates inside a single axes. Nothing guaranteed columns do not collide, and each figure invented its own style. A prompt tweak cannot fix this; the layout must be structural.
+
+### Fix (`methods/agents/matplotlib_plotting_agent.py` only)
+- **Mandatory STYLE BLOCK** prepended verbatim by the agent to every script before it runs (`_style_block_code`, sentinel `# PATCH 14 STYLE BLOCK`): shared rcParams — DejaVu Sans, title 13 bold, axis labels 10, tick labels 9, footnote 8, dpi=200 — plus palette constants (`TRIAL_BLUE #2E6EA6`, `POOLED_RED #B03A2E`, `REF_GREY`, `GRID_GREY`, `VA_BLUE`, `BQT_AMBER`) and `FIGSIZE` from a fixed aspect-ratio table (16:9 → 10×5.6, 5:4 → 8.5×6.8, 4:3 → 8×6, 3:4 → 6×8, 1:1 → 7×7, default 8×6). The model must use FIGSIZE and the palette constants and must not set rcParams or its own figsize. Diagrams use the block too.
+- **FOREST-PLOT TEMPLATE** (`_FOREST_TEMPLATE`, detected by `_is_forest_figure` — "forest" in figure id/title/objective): three-panel GridSpec sharing one y-axis — labels | forest | values (width ratios 2.2/1.6/2.2). Text columns live in their own axes (axis off) and physically cannot collide with the forest or each other. The model fills only the marked DATA sections (rows, pooled row, headers, x-limits, log flag, reference, footnote); it must not place row text with `ax.text` at data coordinates in the forest axes and must not put a legend inside the plot area. Header row at y = n, pooled row at y = −1.0 with a separator at −0.5, footnote as `fig.text` in the reserved bottom band. Two template details caught by visual inspection of the test render: forest y-tick labels are suppressed (row positions are not data) and log minor-tick labels are suppressed (a lone "9 × 10⁻¹" minor label otherwise leaks onto the axis); log major ticks use a plain ScalarFormatter.
+- **Anti-overlap rules** (hard rules in the prompt for non-forest figures): title via `fig.suptitle` only, never `ax.set_title`; legends only BELOW the axes (`fig.legend(loc="lower center", bbox_to_anchor=(0.5, -0.02))`) or not at all, never `ax.legend()` inside the plot; annotations/footnotes as `fig.text` below the axes only, ≥0.35 in clear of the x-axis label; no two text elements share the same y in the same x-range; legend and footnote stack in separate bands when both are needed; every script ends with `tight_layout(rect=[0, 0.04, 1, 0.95])` then `savefig(..., dpi=200, bbox_inches="tight")`.
+- Unchanged: no-invented-data rule, SKIP behavior, blocklist, fix-round loop, PIL verification, `plotting_results.json`/`info.json` contract. `paper_writer.py`, `paper_writing_cli.py`, `run_po.py`, `watchdog.sh` untouched.
+
+### Verification (offline only, mocked LLM)
+- `tests/test_matplotlib_plotting.py`: **ALL PLOTTING TESTS PASSED** (venv python, ~15 s). New scenarios: (F) style block present in all 6 scripts written in the PSVD run, forest prompts carry the template while non-forest prompts do not; (G) a template-shaped subgroup-forest script (real GI numbers: 14-day 1.06 [1.012–1.11], 10-day 0.997 [0.952–1.044], pooled 1.036 [0.997–1.076]) renders a real PNG. Prior scenarios A–E still pass (6/7 rendered, 1 skipped, fix round recovers, writer helper idempotent, blocklist holds). `py_compile` clean on both touched files.
+- The test forest PNG was **looked at, not just verified to exist**: no overlaps, no stray tick labels, footnote clear of the x-label, pooled diamond + separator correct.
+- `tight_layout` prints a harmless UserWarning ("Axes that are not compatible with tight_layout") on the shared-y GridSpec figures; layout is still correct and the run succeeds — left as-is.
+
+### Honest limit
+The model still cannot see its own output, so this fix makes collisions structurally unlikely, not impossible — the visual re-audit after regenerating the GI papers remains the gate.
+
+### Patch 14 addendum (2026-12-01) — derivation rule
+First regeneration attempt exposed a gap: the model SKIPPED three forest plots (Muse AE forest; Hermes ITT primary + AE forests) because the materials' "do not re-derive any number" line made it treat computing a per-trial RR from given n/N counts as forbidden fabrication. That is wrong: computing a per-trial RR/CI from given counts is exact arithmetic, and the first run's figures did it correctly (independently verified: all 9 ITT and 5 AE log-Woolf values match the run-1 figures to two decimals). Fix, in two places: (1) `_code_prompt` plot data rule now authorizes computing per-trial RRs/CIs from given counts via the log-Woolf formula (RR = (a/n1)/(c/n2); SE(log RR) = sqrt(1/a - 1/n1 + 1/c - 1/n2); 95% CI = exp(log RR ± 1.96·SE)), while still forbidding computing pooled estimates or inventing counts; the fix prompt carries the same allowance. (2) The GI materials (not shipped — unpublished data) gained the per-trial RR/CI tables computed that way, and their "do not re-derive" line was narrowed to "do not re-pool". Both regen runs were killed mid-plotting and relaunched with the fix; the previously skipped figures rendered on the second attempt.
+
+### Patch 14 addendum — Hermes tool passes `--resume` (2026-12-01)
+The `paper_orchestra` tool (`hermes/paper_orchestra_tools.py`) now appends `--resume` to the launch command. Resume is a no-op on a fresh output dir and lets a relaunch of the same dir pick up completed phases instead of starting over — the GI Hermes regeneration used it.
