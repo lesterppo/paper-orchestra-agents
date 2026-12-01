@@ -68,7 +68,13 @@ free key would restore native S2 search, which is rate-limited (HTTP
   a figure whose data is absent is skipped, never plotted from invented
   numbers. The upstream PaperBanana agent is Gemini-only and still
   unavailable. No visual critic; diagrams are schematic matplotlib
-  drawings. Without plotting, supply figures in
+  drawings. Patch 14: every figure uses a shared style block (one
+  font, one palette, fixed sizes) and forest plots use a fixed
+  three-panel layout (labels | forest | values), so text columns
+  cannot overlap; legends/footnotes go below the axes, never inside
+  the plot. A per-trial RR/CI may be computed from per-arm counts in
+  the materials (log-Woolf); pooled estimates are never computed.
+  Without plotting, supply figures in
   `raw_materials/figures/`.
 - **First draft only.** It writes up finished work; it does not design
   or run experiments. Verify every number against the experimental log
@@ -92,8 +98,8 @@ setup.sh                   clone pinned upstream + venv + patch + launcher
 run_po.py / run_po.sh      launcher (keys, model routing, TinyTeX PATH)
 live_test_outline.py       outline-only live test (used by `run_po.py outline`)
 watchdog.sh                resume watchdog (DONE/RUNNING/RELAUNCHED/BLOCKED)
-patches/paper-orchestra-agents.patch   the 13 local patches, as one diff
-PATCHES.md                 patch-by-patch narrative (incl. Patch 13)
+patches/paper-orchestra-agents.patch   the 14 local patches, as one diff
+PATCHES.md                 patch-by-patch narrative (incl. Patch 14)
 skills/paper-orchestra/SKILL.md       agent skill
 agents/muse.md             playbook: shell agent
 agents/hermes.md           playbook: tool-calling runner
