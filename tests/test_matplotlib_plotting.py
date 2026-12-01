@@ -28,6 +28,15 @@ Scenarios:
     writes info.json as [{"name", "caption"}]; skipped/missing entries
     are dropped; re-running is idempotent.
   E blocklist: forbidden constructs are detected, clean code passes.
+  F (Patch 14) style block: every script the agent writes under
+    .scripts/ carries the Patch 14 style block (sentinel comment +
+    palette constants); forest figures' code prompts contain the
+    GridSpec template, non-forest figures' do not.
+  G (Patch 14) forest template: a template-shaped script (three-panel
+    GridSpec, FIGSIZE + palette constants, suptitle, tight_layout
+    rect, savefig dpi=200) renders a real PNG for a subgroup forest
+    whose numbers ARE in the inline materials, and the prompt that
+    produced it carried the forest template.
 
 Run: .venv/bin/python tests/test_matplotlib_plotting.py
 """
@@ -83,6 +92,8 @@ plt.bar(
 ```'''
 
 _code_calls = {}
+# title -> bool: did this figure's code prompt carry the forest template?
+_prompts_had_forest_template = {}
 
 
 def _figure_title(prompt):
@@ -102,6 +113,7 @@ def _mock_call_llm(contents, model_name, **kwargs):
         return {"parsed_response": text, "raw_response": text}
     # Code prompt (initial or fix round).
     title = _figure_title(prompt)
+    _prompts_had_forest_template[title] = "FOREST-PLOT TEMPLATE" in prompt
     if "Subgroup" in title:
         # Simulated LLM verdict: the subgroup AUROCs are not tabulated
         # in the raw materials, so the figure must be skipped, not
@@ -173,6 +185,185 @@ def test_agent_on_psvd_plan():
         os.path.join(scripts, "fig_ablation_component_auroc_try1.py")
     ), "try1 (fix round) script missing"
     print("   PASS: 6/7 rendered, 1 skipped, fix round recovered, JSON clean")
+    # F (prompt routing): forest figures got the GridSpec template,
+    # non-forest figures did not.
+    assert _prompts_had_forest_template.get(
+        "Primary AUROC Comparison Across SPLEN-PSVD and Individual Tests"
+    ) or any(
+        v for k, v in _prompts_had_forest_template.items() if "AUROC Comparison" in k
+    ), "forest figure prompt lacked the template"
+    assert any(
+        v for k, v in _prompts_had_forest_template.items()
+        if "Subgroup and Sensitivity" in k
+    ), "subgroup forest prompt lacked the template"
+    assert not any(
+        v for k, v in _prompts_had_forest_template.items()
+        if "Validation and Centre" in k or "Conceptual Dissociation" in k
+    ), "non-forest figure prompt wrongly carried the template"
+    print("   PASS (F-routing): forest prompts carry the template, others do not")
+
+
+def test_style_block_in_scripts():
+    """F (Patch 14): every script the agent accepted and wrote under
+    .scripts/ carries the style block (sentinel + palette + FIGSIZE).
+    Reuses the temp dir of scenario A via a fresh minimal run so the
+    check is self-contained."""
+    print("== F: style block present in every written script ==")
+    mpa.call_llm_with_contents = _mock_call_llm
+    tmp = tempfile.mkdtemp(prefix="po_plot_style_")
+    out_json = os.path.join(tmp, "plotting_results.json")
+    agent = mpa.MatplotlibPlottingAgent(
+        model_name="deepseek-flash", max_critic_rounds=3
+    )
+    agent.run(
+        outline_json_path=OUTLINE,
+        raw_materials_dir=MATERIALS,
+        output_filepath=out_json,
+    )
+    scripts = os.path.join(tmp, "figures", ".scripts")
+    written = [f for f in os.listdir(scripts) if f.endswith(".py")]
+    assert written, "no scripts were written"
+    for name in written:
+        with open(os.path.join(scripts, name), "r", encoding="utf-8") as f:
+            code = f.read()
+        assert "# PATCH 14 STYLE BLOCK" in code, f"no style block in {name}"
+        assert "TRIAL_BLUE" in code and "POOLED_RED" in code, (
+            f"palette constants missing in {name}"
+        )
+        assert "FIGSIZE = " in code, f"FIGSIZE missing in {name}"
+    print(f"   PASS: style block in all {len(written)} written scripts")
+
+
+# Fixed template-shaped forest script (Patch 14): three-panel
+# GridSpec, FIGSIZE + palette constants from the style block,
+# suptitle, tight_layout rect, savefig dpi=200. Numbers are verbatim
+# from the inline materials below (GI meta-analysis subgroup RRs:
+# 14-day 1.06 [1.012-1.11], 10-day 0.997 [0.952-1.044], pooled 1.036
+# [0.997-1.076]). {path} is filled from the prompt's output path.
+FOREST_SCRIPT = '''import matplotlib.gridspec as gridspec
+
+TITLE = "Subgroup forest: 14-day vs 10-day VA dual therapy"
+HEADER_LABEL = "Subgroup"
+HEADER_VALUE = "Trials  |  RR (95% CI)"
+X_LABEL = "Risk ratio (95% CI)"
+X_LIMITS = (0.9, 1.2)
+LOG_SCALE = True
+REFERENCE = 1.0
+ROWS = [
+    ("14-day (6 trials)", 1.06, 1.012, 1.11, "6  |  1.06 (1.012-1.11)"),
+    ("10-day (3 trials)", 0.997, 0.952, 1.044, "3  |  0.997 (0.952-1.044)"),
+]
+POOLED = ("Pooled (random effects)", 1.036, 0.997, 1.076,
+          "9  |  1.036 (0.997-1.076)")
+FOOTNOTE = "Test for subgroup differences: p = 0.066."
+
+n = len(ROWS)
+fig = plt.figure(figsize=FIGSIZE)
+gs = gridspec.GridSpec(1, 3, width_ratios=[2.2, 1.6, 2.2], wspace=0.03, figure=fig)
+ax_lab = fig.add_subplot(gs[0, 0])
+ax_for = fig.add_subplot(gs[0, 1], sharey=ax_lab)
+ax_val = fig.add_subplot(gs[0, 2], sharey=ax_lab)
+ys = list(range(n - 1, -1, -1))
+for ax in (ax_lab, ax_for, ax_val):
+    ax.set_ylim(-1.6, n + 0.6)
+ax_lab.set_xlim(0, 1)
+ax_lab.axis("off")
+ax_val.set_xlim(0, 1)
+ax_val.axis("off")
+for (label, est, lo, hi, rhs), y in zip(ROWS, ys):
+    ax_lab.text(0.0, y, label, ha="left", va="center", fontsize=9)
+    ax_val.text(0.0, y, rhs, ha="left", va="center", fontsize=9)
+    ax_for.errorbar([est], [y], xerr=[[est - lo], [hi - est]], fmt="o",
+                    color=TRIAL_BLUE, ecolor=TRIAL_BLUE, capsize=3, ms=5)
+ax_for.axvline(REFERENCE, color=REF_GREY, lw=1, ls="--")
+if LOG_SCALE:
+    ax_for.set_xscale("log")
+    from matplotlib.ticker import ScalarFormatter
+    ax_for.xaxis.set_major_formatter(ScalarFormatter())
+ax_for.set_xlim(*X_LIMITS)
+ax_for.set_yticks([])  # row positions are not data — no y tick labels
+ax_for.tick_params(which="minor", labelbottom=False)  # log minor ticks (0.2, ..., 0.9) must stay unlabeled
+ax_for.set_xlabel(X_LABEL, fontsize=10)
+ax_for.tick_params(labelsize=9)
+ax_for.grid(True, axis="x", color=GRID_GREY, lw=0.6)
+ax_for.set_axisbelow(True)
+for spine in ("top", "right"):
+    ax_for.spines[spine].set_visible(False)
+ax_lab.text(0.0, n, HEADER_LABEL, ha="left", va="center", fontsize=9, fontweight="bold")
+ax_val.text(0.0, n, HEADER_VALUE, ha="left", va="center", fontsize=9, fontweight="bold")
+py = -1.0
+ax_lab.text(0.0, py, POOLED[0], ha="left", va="center", fontsize=9, fontweight="bold")
+ax_val.text(0.0, py, POOLED[4], ha="left", va="center", fontsize=9, fontweight="bold")
+ax_for.plot([POOLED[1]], [py], marker="D", color=POOLED_RED, ms=7)
+ax_for.errorbar([POOLED[1]], [py], xerr=[[POOLED[1] - POOLED[2]], [POOLED[3] - POOLED[1]]],
+                fmt="none", ecolor=POOLED_RED, capsize=3)
+ax_for.axhline(-0.5, color=GRID_GREY, lw=0.8)
+fig.suptitle(TITLE)
+if FOOTNOTE:
+    fig.text(0.01, 0.005, FOOTNOTE, fontsize=8, color=REF_GREY, ha="left", va="bottom")
+fig.tight_layout(rect=[0, 0.04, 1, 0.95])
+plt.savefig(r"{path}", dpi=200, bbox_inches="tight")
+'''
+
+_forest_prompt = {}
+
+
+def _mock_forest_llm(contents, model_name, **kwargs):
+    prompt = contents[0] if contents else ""
+    if "figure caption" in prompt:
+        text = "Mock caption for the subgroup forest."
+        return {"parsed_response": text, "raw_response": text}
+    _forest_prompt["prompt"] = prompt
+    m = re.search(r"Save the PNG to exactly this path: (\S+)", prompt)
+    assert m, "mock could not find the output path in the code prompt"
+    out_path = m.group(1).rstrip(".")
+    code = "```python\n" + FOREST_SCRIPT.replace("{path}", out_path) + "\n```"
+    return {"parsed_response": code, "raw_response": code}
+
+
+def test_forest_template_renders():
+    """G (Patch 14): a template-shaped forest script renders a real
+    PNG, the prompt carried the forest template, and the executed
+    script contains the style block + template markers."""
+    print("== G: forest template renders ==")
+    mpa.call_llm_with_contents = _mock_forest_llm
+    tmp = tempfile.mkdtemp(prefix="po_plot_forest_")
+    mats = os.path.join(tmp, "materials")
+    os.makedirs(mats)
+    with open(os.path.join(mats, "experimental_log.md"), "w", encoding="utf-8") as f:
+        f.write(
+            "# Experimental log (GI meta-analysis, real numbers)\n\n"
+            "14-day VA dual (6 trials): RR 1.06 (95% CI 1.012-1.11).\n"
+            "10-day VA dual (3 trials): RR 0.997 (95% CI 0.952-1.044).\n"
+            "Test for subgroup differences: p = 0.066.\n"
+            "Pooled RR 1.036 (95% CI 0.997-1.076).\n"
+        )
+    figs_dir = os.path.join(tmp, "figures")
+    os.makedirs(figs_dir)
+    plan = {
+        "figure_id": "fig_test_subgroup_forest",
+        "title": "Test Subgroup Forest Plot",
+        "plot_type": "plot",
+        "aspect_ratio": "16:9",
+        "objective": "Forest plot of 14-day vs 10-day subgroup RRs and the pooled RR.",
+        "data_source": "experimental_log.md",
+    }
+    result = mpa.process_single_figure(
+        plan, mats, figs_dir, model_name="deepseek-flash", max_critic_rounds=3
+    )
+    assert result.get("image_path"), f"forest figure failed: {result}"
+    assert "FOREST-PLOT TEMPLATE" in _forest_prompt["prompt"], (
+        "forest prompt did not carry the template"
+    )
+    assert "GridSpec" in _forest_prompt["prompt"], "template missing GridSpec"
+    _check_png(os.path.join(tmp, result["image_path"]))
+    script = os.path.join(figs_dir, ".scripts", "fig_test_subgroup_forest_try0.py")
+    with open(script, "r", encoding="utf-8") as f:
+        code = f.read()
+    assert "# PATCH 14 STYLE BLOCK" in code, "style block missing in forest script"
+    assert "GridSpec" in code and "TRIAL_BLUE" in code, "template markers missing"
+    assert "fig.suptitle" in code, "template must use fig.suptitle"
+    print("   PASS: forest template renders, prompt + script carry the fix")
 
 
 def test_writer_helper():
@@ -214,6 +405,8 @@ def test_blocklist():
 
 def main():
     test_agent_on_psvd_plan()
+    test_style_block_in_scripts()
+    test_forest_template_renders()
     test_writer_helper()
     test_blocklist()
     print("ALL PLOTTING TESTS PASSED")
